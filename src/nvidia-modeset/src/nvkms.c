@@ -290,7 +290,9 @@ static NVDispEvoPtr GetDispEvo(
 {
     struct NvKmsPerOpenDev *pOpenDev = GetPerOpenDev(pOpen, deviceHandle);
 
-    if (pOpenDev == NULL) {
+    /* Reject late display ioctls after surprise removal. */
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return NULL;
     }
 
