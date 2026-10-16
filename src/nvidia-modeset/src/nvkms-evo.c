@@ -198,6 +198,15 @@ NVDevEvoPtr nvFindDevEvoByDeviceId(struct NvKmsDeviceId deviceId)
     NVDevEvoPtr pDevEvo;
 
     FOR_ALL_EVO_DEVS(pDevEvo) {
+        /*
+         * A device whose GPU fell off the bus lives on until its last client
+         * closes it.  The GPU may meanwhile be re-probed under the same
+         * deviceId; new clients must get a fresh device for it.
+         */
+        if (pDevEvo->gpuLost) {
+            continue;
+        }
+
         if (pDevEvo->isSOCDisplay &&
             (deviceId.rmDeviceId == NVKMS_DEVICE_ID_TEGRA)) {
             return pDevEvo;
