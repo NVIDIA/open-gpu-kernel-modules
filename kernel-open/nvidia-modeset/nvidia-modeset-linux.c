@@ -890,6 +890,10 @@ static void nvkms_resume(NvU32 gpuId)
 
 static void nvkms_remove(NvU32 gpuId)
 {
+    down(&nvkms_lock);
+    nvKmsGpuRemoved(gpuId);
+    up(&nvkms_lock);
+
     nvKmsKapiRemove(gpuId);
 
     // Eventually, this function should also terminate all NVKMS clients and

@@ -66,6 +66,10 @@ static void MoveCursorC5(NVDevEvoPtr pDevEvo, NvU32 head,
     NVC57ADispCursorImmControlPio *pEvoCursorControl =
         pDevEvo->cursorPio[head];
 
+    if (pDevEvo->gpuLost) {
+        return;
+    }
+
     WaitForFreeSpace(pDevEvo, pEvoCursorControl);
     pEvoCursorControl->SetCursorHotSpotPointOut[0] =
             DRF_NUM(C57A, _SET_CURSOR_HOT_SPOT_POINT_OUT, _X, x) |
@@ -80,6 +84,10 @@ static void ReleaseElvC5(NVDevEvoPtr pDevEvo, NvU32 head)
 {
     NVC57ADispCursorImmControlPio *pEvoCursorControl =
         pDevEvo->cursorPio[head];
+
+    if (pDevEvo->gpuLost) {
+        return;
+    }
 
     WaitForFreeSpace(pDevEvo, pEvoCursorControl);
     pEvoCursorControl->Update =
