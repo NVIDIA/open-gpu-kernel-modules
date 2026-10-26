@@ -661,6 +661,13 @@ NV_STATUS uvm_gpu_replayable_buffer_flush(uvm_gpu_t *gpu)
 {
     NV_STATUS status = NV_OK;
 
+    // The GPU fell off the bus: its fault buffer is gone together with it and
+    // reading PUT / writing GET would touch an unmapped BAR. This is reached
+    // from suspend and from mm / channel teardown, so it must not hang or
+    // crash.
+    if (uvm_parent_gpu_is_lost(gpu->parent))
+        return NV_ERR_GPU_IS_LOST;
+
     // Disables replayable fault interrupts and fault servicing
     uvm_parent_gpu_replayable_faults_isr_lock(gpu->parent);
 

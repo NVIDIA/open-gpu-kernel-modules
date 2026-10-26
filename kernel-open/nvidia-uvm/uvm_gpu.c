@@ -647,10 +647,13 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
                              gpu->parent->fault_buffer.replayable.cached_get);
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_cached_put           %u\n",
                              gpu->parent->fault_buffer.replayable.cached_put);
-        UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_get                  %u\n",
-                             gpu->parent->fault_buffer_hal->read_get(gpu->parent));
-        UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_put                  %u\n",
-                             gpu->parent->fault_buffer_hal->read_put(gpu->parent));
+        // get/put live in the BAR, which is gone for a GPU that fell off the bus
+        if (!uvm_parent_gpu_is_lost(gpu->parent)) {
+            UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_get                  %u\n",
+                                 gpu->parent->fault_buffer_hal->read_get(gpu->parent));
+            UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_put                  %u\n",
+                                 gpu->parent->fault_buffer_hal->read_put(gpu->parent));
+        }
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_fault_batch_size     %u\n",
                              gpu->parent->fault_buffer.max_batch_size);
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_replay_policy        %s\n",
@@ -1904,6 +1907,42 @@ static void uvm_parent_gpu_destroy(nv_kref_t *nv_kref)
     deinit_access_counters_serialize_clear_tracker(parent_gpu);
 
     uvm_kvfree(parent_gpu);
+}
+
+bool uvm_parent_gpu_is_lost(uvm_parent_gpu_t *parent_gpu)
+{
+    struct pci_dev *pci_dev;
+    u16 vendor;
+
+    if (READ_ONCE(parent_gpu->is_lost))
+        return true;
+
+    // pci_dev is valid between nvUvmInterfaceRegisterGpu() and
+    // nvUvmInterfaceUnregisterGpu(); after that nothing touches the GPU anyway.
+    pci_dev = READ_ONCE(parent_gpu->pci_dev);
+    if (!pci_dev)
+        return false;
+
+    // pci_channel_offline(): AER/DPC froze the device. The config read fails
+    // for a device pciehp has marked disconnected, and returns all ones when
+    // the link is down but the hotplug event has not been processed yet.
+    //
+    // A device in D3cold is powered off and its config space reads all ones
+    // as well, but it is not lost; pci_channel_offline() already covers a
+    // device that pciehp removed, so the read is skipped for D3cold. The flag
+    // is sticky, a false positive would disable the fault handling for good.
+    if (!pci_channel_offline(pci_dev)) {
+        if (pci_dev->current_state == PCI_D3cold)
+            return false;
+
+        if (pci_read_config_word(pci_dev, PCI_VENDOR_ID, &vendor) == PCIBIOS_SUCCESSFUL && vendor != 0xFFFF)
+            return false;
+    }
+
+    if (!xchg(&parent_gpu->is_lost, true))
+        UVM_ERR_PRINT("GPU %s fell off the bus, skipping MMIO access\n", uvm_parent_gpu_name(parent_gpu));
+
+    return true;
 }
 
 void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *parent_gpu)

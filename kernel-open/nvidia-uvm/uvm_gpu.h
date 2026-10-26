@@ -1010,6 +1010,13 @@ struct uvm_parent_gpu_struct
     // nvUvmInterfaceUnregisterGpu()).
     struct pci_dev *pci_dev;
 
+    // Set (and never cleared) once the GPU is known to be gone from the bus
+    // (see uvm_parent_gpu_is_lost()). The BAR mappings used for MMIO must not
+    // be touched afterwards.
+    //
+    // Written with WRITE_ONCE, may be read without any lock.
+    bool is_lost;
+
     // On kernels with NUMA support, this entry contains the closest CPU NUMA
     // node to this GPU. Otherwise, the value will be -1.
     int closest_cpu_numa_node;
@@ -1644,6 +1651,23 @@ static NvU64 uvm_gpu_retained_count(uvm_gpu_t *gpu)
 // Decrease the refcount on the parent GPU object, and actually delete the
 // object if the refcount hits zero.
 void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *parent_gpu);
+
+// Returns true if the GPU has fallen off the PCIe bus (surprise removal, link
+// down, AER channel offline, config space reads all ones). Any MMIO access to
+// such a GPU is a bug: the BAR may already be unmapped (page fault) or reads
+// return all ones.
+//
+// The result is sticky. Safe in any context (it only does a PCI config space
+// read). The first call after the GPU disappeared does the config read, later
+// ones are a plain load. Callers on cold paths (suspend, release) should use
+// this; the interrupt top half only looks at the cached state, see
+// uvm_parent_gpu_is_lost_cached().
+bool uvm_parent_gpu_is_lost(uvm_parent_gpu_t *parent_gpu);
+
+static bool uvm_parent_gpu_is_lost_cached(uvm_parent_gpu_t *parent_gpu)
+{
+    return READ_ONCE(parent_gpu->is_lost);
+}
 
 // waiting for any unfinished trackers contained by the parent GPU.
 void uvm_parent_gpu_sync_trackers(uvm_parent_gpu_t *parent_gpu);

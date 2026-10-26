@@ -254,6 +254,15 @@ static NV_STATUS uvm_isr_top_half(const NvProcessorUuid *gpu_uuid)
     nv_kref_get(&parent_gpu->gpu_kref);
     uvm_spin_unlock_irqrestore(&g_uvm_global.gpu_table_lock);
 
+    // The GPU is gone: there is no interrupt of its own to handle, and the
+    // pending checks below read the PUT registers from the BAR. Only the cached
+    // state is used here to keep the top half cheap; it is set by the first
+    // cold path that notices the loss.
+    if (uvm_parent_gpu_is_lost_cached(parent_gpu)) {
+        uvm_parent_gpu_kref_put(parent_gpu);
+        return NV_ERR_NO_INTR_PENDING;
+    }
+
     // Now that we got a GPU object, lock it so that it can't be removed without
     // us noticing.
     uvm_spin_lock_irqsave(&parent_gpu->isr.interrupts_lock);
@@ -801,8 +810,10 @@ void uvm_parent_gpu_replayable_faults_isr_unlock(uvm_parent_gpu_t *parent_gpu)
         //     retriggered by RM's top level rearm.
         // clear_replayable_faults is a no-op for architectures that don't
         // support pulse-based interrupts.
-        parent_gpu->fault_buffer_hal->clear_replayable_faults(parent_gpu,
-                                                              parent_gpu->fault_buffer.replayable.cached_get);
+        if (!uvm_parent_gpu_is_lost(parent_gpu)) {
+            parent_gpu->fault_buffer_hal->clear_replayable_faults(parent_gpu,
+                                                                  parent_gpu->fault_buffer.replayable.cached_get);
+        }
     }
 
     // This unlock call has to be out-of-order unlock due to interrupts_lock
@@ -857,7 +868,8 @@ void uvm_access_counters_isr_unlock(uvm_access_counter_buffer_t *access_counters
 
     uvm_access_counters_intr_enable(access_counters);
 
-    if (parent_gpu->isr.access_counters[notif_buf_index].handling_ref_count > 0)
+    if (parent_gpu->isr.access_counters[notif_buf_index].handling_ref_count > 0 &&
+        !uvm_parent_gpu_is_lost(parent_gpu))
         ac_hal->clear_access_counter_notifications(access_counters, access_counters->cached_get);
 
     // This unlock call has to be out-of-order unlock due to interrupts_lock
@@ -871,7 +883,11 @@ static void uvm_parent_gpu_replayable_faults_intr_disable(uvm_parent_gpu_t *pare
 {
     uvm_assert_spinlock_locked(&parent_gpu->isr.interrupts_lock);
 
-    if (parent_gpu->isr.replayable_faults.handling && parent_gpu->isr.replayable_faults.disable_intr_ref_count == 0)
+    // The interrupt enable registers live in the BAR; a GPU that fell off the
+    // bus has no interrupts to mask (and the BAR may be unmapped). The ref
+    // count is still kept so that enable/disable stay balanced.
+    if (parent_gpu->isr.replayable_faults.handling && parent_gpu->isr.replayable_faults.disable_intr_ref_count == 0 &&
+        !uvm_parent_gpu_is_lost(parent_gpu))
         parent_gpu->fault_buffer_hal->disable_replayable_faults(parent_gpu);
 
     ++parent_gpu->isr.replayable_faults.disable_intr_ref_count;
@@ -883,7 +899,8 @@ static void uvm_parent_gpu_replayable_faults_intr_enable(uvm_parent_gpu_t *paren
     UVM_ASSERT(parent_gpu->isr.replayable_faults.disable_intr_ref_count > 0);
 
     --parent_gpu->isr.replayable_faults.disable_intr_ref_count;
-    if (parent_gpu->isr.replayable_faults.handling && parent_gpu->isr.replayable_faults.disable_intr_ref_count == 0)
+    if (parent_gpu->isr.replayable_faults.handling && parent_gpu->isr.replayable_faults.disable_intr_ref_count == 0 &&
+        !uvm_parent_gpu_is_lost(parent_gpu))
         parent_gpu->fault_buffer_hal->enable_replayable_faults(parent_gpu);
 }
 
@@ -901,7 +918,8 @@ void uvm_access_counters_intr_disable(uvm_access_counter_buffer_t *access_counte
     // race occurs
     if (parent_gpu->isr.access_counters[notif_buf_index].handling_ref_count > 0 &&
         parent_gpu->isr.access_counters[notif_buf_index].disable_intr_ref_count == 0) {
-        parent_gpu->access_counter_buffer_hal->disable_access_counter_notifications(access_counters);
+        if (!uvm_parent_gpu_is_lost(parent_gpu))
+            parent_gpu->access_counter_buffer_hal->disable_access_counter_notifications(access_counters);
     }
 
     ++parent_gpu->isr.access_counters[notif_buf_index].disable_intr_ref_count;
@@ -920,6 +938,7 @@ void uvm_access_counters_intr_enable(uvm_access_counter_buffer_t *access_counter
 
     if (parent_gpu->isr.access_counters[notif_buf_index].handling_ref_count > 0 &&
         parent_gpu->isr.access_counters[notif_buf_index].disable_intr_ref_count == 0) {
-        parent_gpu->access_counter_buffer_hal->enable_access_counter_notifications(access_counters);
+        if (!uvm_parent_gpu_is_lost(parent_gpu))
+            parent_gpu->access_counter_buffer_hal->enable_access_counter_notifications(access_counters);
     }
 }
