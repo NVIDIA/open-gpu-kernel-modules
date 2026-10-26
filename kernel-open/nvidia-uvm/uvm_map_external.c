@@ -584,8 +584,9 @@ static void uvm_release_rm_handle(struct nv_kref *ref)
     if (mem_handle->rm_handle) {
         NV_STATUS status;
 
-        status = uvm_rm_locked_call(nvUvmInterfaceFreeDupedHandle(uvm_gpu_device_handle(mem_handle->gpu),
-                                                                  mem_handle->rm_handle));
+        status = uvm_rm_teardown_call(mem_handle->gpu->parent,
+                                      nvUvmInterfaceFreeDupedHandle(uvm_gpu_device_handle(mem_handle->gpu),
+                                                                    mem_handle->rm_handle));
         UVM_ASSERT(status == NV_OK);
     }
     uvm_kvfree(mem_handle);

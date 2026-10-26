@@ -393,6 +393,11 @@ static void unregister_gpu(uvm_va_space_t *va_space,
 
     uvm_assert_rwsem_locked_write(&va_space->lock);
 
+    // Settle the lost state before the GPU is unregistered from the VA ranges:
+    // that unmaps pages with pushes, which a lost GPU must refuse (see
+    // __uvm_push_begin_acquire_with_info()).
+    uvm_parent_gpu_is_lost(gpu->parent);
+
     if (peers_to_release)
         uvm_processor_mask_zero(peers_to_release);
 
@@ -1520,7 +1525,10 @@ void uvm_gpu_va_space_unset_page_dir(uvm_gpu_va_space_t *gpu_va_space)
     if (gpu_va_space->did_set_page_directory) {
         NV_STATUS status;
 
-        status = uvm_rm_locked_call(nvUvmInterfaceUnsetPageDirectory(gpu_va_space->duped_gpu_va_space));
+        // A lost GPU has no page directory to unset any more; the flag is
+        // cleared either way, so the unset is not retried.
+        status = uvm_rm_teardown_call(gpu_va_space->gpu->parent,
+                                      nvUvmInterfaceUnsetPageDirectory(gpu_va_space->duped_gpu_va_space));
         UVM_ASSERT_MSG(status == NV_OK,
                        "nvUvmInterfaceUnsetPageDirectory() failed: %s, GPU %s\n",
                        nvstatusToString(status),
@@ -1571,8 +1579,10 @@ static void destroy_gpu_va_space(uvm_gpu_va_space_t *gpu_va_space)
     if (gpu_va_space->page_tables.root)
         uvm_page_tree_deinit(&gpu_va_space->page_tables);
 
-    if (gpu_va_space->duped_gpu_va_space)
-        uvm_rm_locked_call_void(nvUvmInterfaceAddressSpaceDestroy(gpu_va_space->duped_gpu_va_space));
+    if (gpu_va_space->duped_gpu_va_space) {
+        uvm_rm_teardown_call_void(gpu_va_space->gpu->parent,
+                                  nvUvmInterfaceAddressSpaceDestroy(gpu_va_space->duped_gpu_va_space));
+    }
 
     // If the state is DEAD, then this GPU VA space is tracked in
     // va_space->gpu_va_space_deferred_free. uvm_ats_unregister_gpu_va_space may

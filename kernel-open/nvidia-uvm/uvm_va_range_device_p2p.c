@@ -112,8 +112,8 @@ void uvm_va_range_free_device_p2p_mem(uvm_device_p2p_mem_t *p2p_mem)
     // users to complete above. On coherent systems there may still be in-kernel
     // users however in this case the kernel is responsible for freeing the
     // pages when they are eventually unpinned.
-    uvm_rm_locked_call(nvUvmInterfaceFreeDupedHandle(uvm_gpu_device_handle(gpu),
-                                                     p2p_mem->rm_memory_handle));
+    uvm_rm_teardown_call(gpu->parent,
+                         nvUvmInterfaceFreeDupedHandle(uvm_gpu_device_handle(gpu), p2p_mem->rm_memory_handle));
     uvm_kvfree(p2p_mem->pfns);
     uvm_kvfree(p2p_mem);
 }

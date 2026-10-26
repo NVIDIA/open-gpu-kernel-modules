@@ -786,8 +786,15 @@ void uvm_user_channel_stop(uvm_user_channel_t *user_channel)
     // TODO: Bug 1737765. This doesn't stop the user from putting the
     //       channel back on the runlist, which could put stale instance
     //       pointers back in the fault buffer.
-    uvm_rm_locked_call_void(nvUvmInterfaceStopChannel(user_channel->rm_retained_channel,
-                                                      va_space->user_channel_stops_are_immediate));
+    //
+    // A lost GPU cannot be told to stop anything: RM freed the channel with the
+    // GPU, and nvUvmInterfaceStopChannel() would look the channel up through the
+    // freed OBJGPU (oops in gpuGetKernelFifoShared() on process exit). The
+    // channel is dead anyway; only the bookkeeping below is needed so that
+    // uvm_user_channel_detach() can proceed.
+    uvm_rm_teardown_call_void(user_channel->gpu->parent,
+                              nvUvmInterfaceStopChannel(user_channel->rm_retained_channel,
+                                                        va_space->user_channel_stops_are_immediate));
 
     // Multiple threads could perform this set concurrently, but is_bound never
     // transitions back to 1 after being set to 0 so that's not a problem.
@@ -887,8 +894,11 @@ void uvm_user_channel_destroy_detached(uvm_user_channel_t *user_channel)
         uvm_kvfree(user_channel->resources);
     }
 
+    // For a lost GPU the retained channel is not given back to RM (see
+    // uvm_rm_teardown_call_void()); the UVM side is freed below as usual.
     if (user_channel->rm_retained_channel)
-        uvm_rm_locked_call_void(nvUvmInterfaceReleaseChannel(user_channel->rm_retained_channel));
+        uvm_rm_teardown_call_void(user_channel->gpu->parent,
+                                  nvUvmInterfaceReleaseChannel(user_channel->rm_retained_channel));
 
     uvm_user_channel_release(user_channel);
 }
@@ -989,7 +999,7 @@ static NV_STATUS uvm_test_check_channel_va_space_get_info(uvm_va_space_t *va_spa
     if (status != NV_OK)
         goto out;
 
-    uvm_rm_locked_call_void(nvUvmInterfaceReleaseChannel(rm_retained_channel));
+    uvm_rm_teardown_call_void(gpu->parent, nvUvmInterfaceReleaseChannel(rm_retained_channel));
 
 out:
     uvm_va_space_up_read_rm(va_space);

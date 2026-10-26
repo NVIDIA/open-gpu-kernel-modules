@@ -1669,6 +1669,37 @@ static bool uvm_parent_gpu_is_lost_cached(uvm_parent_gpu_t *parent_gpu)
     return READ_ONCE(parent_gpu->is_lost);
 }
 
+// RM calls that only release or tear down objects of a GPU (destroy, free,
+// unmap, stop, release). Once the GPU is lost, RM has already freed its side of
+// those objects together with the GPU (OBJGPU, devices, channels, PMA), and the
+// handles / pointers UVM still holds point to freed memory, so the call itself
+// would crash. Skipping the call is the only way to finish the teardown. What
+// RM keeps for the skipped objects (small tracking structures) is not reachable
+// from UVM and is bounded by the lifetime of the RM client.
+//
+// The _void variant skips the call; the other one evaluates to NV_OK in that
+// case, so callers that assert on the status of a release keep working.
+//
+// Not for calls that bring objects up or move data: those must fail, not
+// pretend success. nvUvmInterfaceUnregisterGpu() is not wrapped either: it
+// only drops the kernel client reference and its release for a removed GPU is
+// handled in nv.c (nv_consume_stale_ref()), and skipping it would keep that
+// stale reference forever.
+//
+// parent_gpu is evaluated once. The check is not atomic with the call: the GPU
+// can still disappear in between, which only RM itself can cover.
+#define uvm_rm_teardown_call_void(parent_gpu, call) ({  \
+        if (!uvm_parent_gpu_is_lost(parent_gpu))        \
+            uvm_rm_locked_call_void(call);              \
+    })
+
+#define uvm_rm_teardown_call(parent_gpu, call) ({       \
+        NV_STATUS _teardown_status = NV_OK;             \
+        if (!uvm_parent_gpu_is_lost(parent_gpu))        \
+            _teardown_status = uvm_rm_locked_call(call);\
+        _teardown_status;                               \
+    })
+
 // waiting for any unfinished trackers contained by the parent GPU.
 void uvm_parent_gpu_sync_trackers(uvm_parent_gpu_t *parent_gpu);
 

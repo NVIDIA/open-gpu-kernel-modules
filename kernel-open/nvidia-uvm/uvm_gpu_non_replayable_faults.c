@@ -182,9 +182,15 @@ void uvm_parent_gpu_non_replayable_buffer_flush(uvm_parent_gpu_t *parent_gpu)
     // to schedule the bottom half.
     // uvm_parent_gpu_schedule_non_replayable_faults_handler() does that check
     // for us.
-    uvm_spin_lock_irqsave(&parent_gpu->isr.interrupts_lock);
-    uvm_parent_gpu_schedule_non_replayable_faults_handler(parent_gpu);
-    uvm_spin_unlock_irqrestore(&parent_gpu->isr.interrupts_lock);
+    //
+    // A lost GPU has nothing pending: the check below calls into RM with the
+    // fault buffer of a GPU that RM already freed. Deferred free of every user
+    // channel comes through here.
+    if (!uvm_parent_gpu_is_lost(parent_gpu)) {
+        uvm_spin_lock_irqsave(&parent_gpu->isr.interrupts_lock);
+        uvm_parent_gpu_schedule_non_replayable_faults_handler(parent_gpu);
+        uvm_spin_unlock_irqrestore(&parent_gpu->isr.interrupts_lock);
+    }
 
     // Wait for the non-replayable bottom half to finish servicing. This relies
     // on the greedy nature of the non-replayable bottom half:
