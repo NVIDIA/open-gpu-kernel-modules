@@ -2422,7 +2422,7 @@ static void nvidia_close_deferred(void *data)
      */
     if (nv != NULL)
     {
-        in_surprise_removal = NV_IS_DEVICE_IN_SURPRISE_REMOVAL(nv);
+        in_surprise_removal = (nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL) != 0;
     }
 
     if (in_surprise_removal)
@@ -2485,7 +2485,7 @@ nvidia_close(
     if (nvl != NULL)
     {
         nv = NV_STATE_PTR(nvl);
-        in_surprise_removal = NV_IS_DEVICE_IN_SURPRISE_REMOVAL(nv);
+        in_surprise_removal = (nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL) != 0;
     }
 
     rc = nv_wait_open_complete_interruptible(nvlfp);
@@ -5632,8 +5632,6 @@ int nvidia_dev_get(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
 void nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
 {
     nv_linux_state_t *nvl;
-    nv_state_t *nv;
-    NV_STATUS status;
 
     /* Takes nvl->ldata_lock */
     nvl = find_gpu_id(gpu_id);
