@@ -2225,7 +2225,8 @@ static NvBool SetCursorImage(struct NvKmsPerOpen *pOpen,
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
@@ -2311,7 +2312,8 @@ static NvBool SetLut(struct NvKmsPerOpen *pOpen,
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
@@ -3750,7 +3752,8 @@ static NvBool QueryDpyCRC32(struct NvKmsPerOpen *pOpen,
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
@@ -4708,7 +4711,8 @@ static NvBool EnableVblankSemControl(
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
@@ -4758,7 +4762,8 @@ static NvBool DisableVblankSemControl(
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
@@ -4787,7 +4792,8 @@ static NvBool AccelVblankSemControls(
 
     struct NvKmsPerOpenDev *pOpenDev =
         GetPerOpenDev(pOpen, pParams->request.deviceHandle);
-    if (pOpenDev == NULL) {
+    if (pOpenDev == NULL || pOpenDev->pDevEvo == NULL ||
+        pOpenDev->pDevEvo->gpuLost) {
         return FALSE;
     }
 
