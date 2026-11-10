@@ -723,6 +723,16 @@ error:
     uvm_global_set_fatal_error(status);
 }
 
+// A lost GPU will never release the semaphore, and its payload reads as all
+// ones from the gone BAR, so all queued work counts as completed.
+static NvU64 complete_queued_value_of_lost_gpu(uvm_gpu_tracking_semaphore_t *tracking_semaphore, NvU64 old_value)
+{
+    NvU64 new_value = max(old_value, READ_ONCE(tracking_semaphore->queued_value));
+
+    atomic64_set(&tracking_semaphore->completed_value, new_value);
+    return new_value;
+}
+
 static NvU64 update_completed_value_locked(uvm_gpu_tracking_semaphore_t *tracking_semaphore)
 {
     NvU64 old_value = atomic64_read(&tracking_semaphore->completed_value);
@@ -730,11 +740,15 @@ static NvU64 update_completed_value_locked(uvm_gpu_tracking_semaphore_t *trackin
     NvU32 old_sem_value = (NvU32)old_value;
     NvU32 new_sem_value;
     NvU64 new_value;
+    uvm_parent_gpu_t *parent_gpu = tracking_semaphore->semaphore.page->pool->gpu->parent;
 
     if (tracking_semaphore_uses_mutex(tracking_semaphore))
         uvm_assert_mutex_locked(&tracking_semaphore->m_lock);
     else
         uvm_assert_spinlock_locked(&tracking_semaphore->s_lock);
+
+    if (uvm_parent_gpu_is_lost_cached(parent_gpu))
+        return complete_queued_value_of_lost_gpu(tracking_semaphore, old_value);
 
     if (gpu_semaphore_is_secure(&tracking_semaphore->semaphore)) {
         // TODO: Bug 4008734: [UVM][HCC] Extend secure tracking semaphore
@@ -771,6 +785,9 @@ static NvU64 update_completed_value_locked(uvm_gpu_tracking_semaphore_t *trackin
     // pushes as GPFIFO entries).
     if (unlikely(new_sem_value < old_sem_value))
         new_value += 1ULL << 32;
+
+    if (new_value - old_value > UVM_GPU_SEMAPHORE_MAX_JUMP && uvm_parent_gpu_is_lost(parent_gpu))
+        return complete_queued_value_of_lost_gpu(tracking_semaphore, old_value);
 
     // Check for unexpected large jumps of the semaphore value
     UVM_ASSERT_MSG_RELEASE(new_value - old_value <= UVM_GPU_SEMAPHORE_MAX_JUMP,
