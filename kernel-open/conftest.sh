@@ -4894,6 +4894,24 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT" "" "functions"
         ;;
 
+        drm_connector_attach_max_bpc_property)
+            #
+            # Determine if the function
+            # drm_connector_attach_max_bpc_property() is present.
+            #
+            # Added together with the "max bpc" connector property in v5.0.
+            #
+            CODE="
+            #include <drm/drm_crtc.h>
+            #include <drm/drm_connector.h>
+
+            void conftest_drm_connector_attach_max_bpc_property(void) {
+                drm_connector_attach_max_bpc_property();
+            }"
+
+            compile_check_conftest "$CODE" "NV_DRM_CONNECTOR_ATTACH_MAX_BPC_PROPERTY_PRESENT" "" "functions"
+        ;;
+
         mmu_interval_notifier)
             #
             # Determine if mmu_interval_notifier struct is present or not

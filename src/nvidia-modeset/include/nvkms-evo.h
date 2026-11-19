@@ -276,6 +276,7 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
     enum NvKmsOutputColorimetry colorimetry,
     const enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat,
     const enum NvKmsDpyAttributeColorBpcValue requestedColorBpc,
+    const enum NvKmsDpyAttributeColorBpcValue maxColorBpc,
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
     enum NvKmsDpyAttributeCurrentColorFormatValue *pCurrentColorFormat,
     enum NvKmsDpyAttributeColorBpcValue *pCurrentColorBpc,

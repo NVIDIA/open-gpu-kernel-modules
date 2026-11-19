@@ -2090,7 +2090,11 @@ struct NvKmsSetModeOneHeadRequest {
     NvBool colorFormatSpecified;
 
     /*!
-     * Output color bpc. Valid only when colorBpcSpecified is true.
+     * Output color bpc. When colorBpcSpecified is true, NVKMS uses exactly
+     * this bpc or fails the modeset. When colorBpcSpecified is false, a value
+     * other than NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN is an upper
+     * bound for the bpc NVKMS chooses (zero-initialized requests are
+     * unaffected).
      */
     enum NvKmsDpyAttributeColorBpcValue colorBpc;
     NvBool colorBpcSpecified;

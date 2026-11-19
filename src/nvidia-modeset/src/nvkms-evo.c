@@ -2677,7 +2677,8 @@ static enum NvKmsDpyAttributeColorBpcValue ChooseColorBpc(
     const NVDpyEvoRec *pDpyEvo,
     const enum NvKmsDpyAttributeColorBpcValue requested,
     const enum NvKmsDpyAttributeColorBpcValue max,
-    const enum NvKmsDpyAttributeColorBpcValue min)
+    const enum NvKmsDpyAttributeColorBpcValue min,
+    const enum NvKmsDpyAttributeColorBpcValue cap)
 {
     enum NvKmsDpyAttributeColorBpcValue result = requested;
 
@@ -2688,16 +2689,30 @@ static enum NvKmsDpyAttributeColorBpcValue ChooseColorBpc(
         result = min;
     }
 
+    /*
+     * Without an explicit request, honor the client's upper bound (the DRM
+     * "max bpc" property), but never go below what this format supports.
+     */
+    if ((requested == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) &&
+        (cap != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) &&
+        (result > cap)) {
+        result = (cap < min) ? min : cap;
+    }
+
     if (nvDpyIsHdmiEvo(pDpyEvo) &&
         !nvDpyIsHdmiDepth30Evo(pDpyEvo) &&
         (result == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10)) {
         /*
          * It's possible that (minBpc < result < maxBpc), result = 10bpc,
          * and 10bpc is unsupported (Turing HDMI). Check this case here. This
-         * should only happen if a bpc was explicitly requested, since otherwise
-         * the maxBpc is chosen, and maxBpc is guaranteed to be supported. 
+         * should only happen if a bpc was explicitly requested or capped,
+         * since otherwise the maxBpc is chosen, and maxBpc is guaranteed to
+         * be supported. A cap only limits the depth, so fall back to 8bpc.
          */
-        nvAssert(requested != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
+        if ((requested == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) &&
+            (min <= NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)) {
+            return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+        }
         return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
     }
 
@@ -2736,6 +2751,9 @@ static NvBool IsYuv42010BPCSupported(
  * the dpy's color format capailities, the given modeset parameters (YUV420
  * mode and output transfer function) and the requested color format and range.
  *
+ * If no bpc is requested, maxColorBpc (when not UNKNOWN) limits the chosen
+ * bpc; the format's minimum bpc still applies.
+ *
  * This needs to be called during a modeset as well as when the requested color
  * format or range have changed.
  *
@@ -2749,6 +2767,7 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
     enum NvKmsOutputColorimetry colorimetry,
     const enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat,
     const enum NvKmsDpyAttributeColorBpcValue requestedColorBpc,
+    const enum NvKmsDpyAttributeColorBpcValue maxColorBpc,
     const enum NvKmsDpyAttributeColorRangeValue requestedColorRange,
     enum NvKmsDpyAttributeCurrentColorFormatValue *pCurrentColorFormat,
     enum NvKmsDpyAttributeColorBpcValue *pCurrentColorBpc,
@@ -2791,7 +2810,8 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
         newColorBpc = ChooseColorBpc(pDpyEvo,
                                      requestedColorBpc,
                                      maxBpc,
-                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8);
+                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8,
+                                     maxColorBpc);
 
         nvAssert(colorFormatsInfo.rgb444.maxBpc >=
                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8);
@@ -2811,7 +2831,8 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
             newColorBpc = ChooseColorBpc(pDpyEvo,
                                          requestedColorBpc,
                                          colorFormatsInfo.rgb444.maxBpc,
-                                         colorFormatsInfo.rgb444.minBpc);
+                                         colorFormatsInfo.rgb444.minBpc,
+                                         maxColorBpc);
             if (colorFormatSpecified ||
                 ((newColorBpc == requestedColorBpc) ||
                  /* If neither a color format nor bpc is specified, prefer RGB at its max bpc */
@@ -2825,7 +2846,8 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
             newColorBpc = ChooseColorBpc(pDpyEvo,
                                          requestedColorBpc,
                                          colorFormatsInfo.yuv422.maxBpc,
-                                         colorFormatsInfo.yuv422.minBpc);
+                                         colorFormatsInfo.yuv422.minBpc,
+                                         maxColorBpc);
             if (colorFormatSpecified || (newColorBpc == requestedColorBpc)) break;
             /* fall through */
         case NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_YCbCr444:
@@ -2833,7 +2855,8 @@ NvBool nvChooseCurrentColorFormatAndRangeEvo(
             newColorBpc = ChooseColorBpc(pDpyEvo,
                                          requestedColorBpc,
                                          colorFormatsInfo.yuv444.maxBpc,
-                                         colorFormatsInfo.yuv444.minBpc);
+                                         colorFormatsInfo.yuv444.minBpc,
+                                         maxColorBpc);
             break;
         default:
             nvAssert(!"Invalid Requested Color Format");
@@ -7039,7 +7062,8 @@ NvBool nvDowngradeColorFormatAndBpc(
                     }
                     /* The downgrade is only valid if we can pick pDpyColor->bpc */
                     if (ChooseColorBpc(pDpyEvo, pDpyColor->bpc, pSupportedColorFormats->yuv422.maxBpc,
-                                       pSupportedColorFormats->yuv422.minBpc) != pDpyColor->bpc) {
+                                       pSupportedColorFormats->yuv422.minBpc,
+                                       NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) != pDpyColor->bpc) {
                         /*
                          * This can only fail if a BPC was specified, otherwise we use yuv422.maxBpc,
                          * which is guaranteed to be supported by the GPU + display. 

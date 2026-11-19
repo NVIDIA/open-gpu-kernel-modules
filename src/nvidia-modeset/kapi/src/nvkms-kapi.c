@@ -3492,12 +3492,15 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
                 headModeSetConfig->colorFormat;
         paramsHead->colorFormatSpecified = TRUE;
 
-        paramsHead->colorBpc =
-            (enum NvKmsDpyAttributeColorBpcValue)
-                headModeSetConfig->colorBpc;
         paramsHead->colorBpcSpecified =
             (headModeSetConfig->colorBpc !=
              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
+        /* Without an exact bpc, colorBpc carries the optional upper bound. */
+        paramsHead->colorBpc =
+            (enum NvKmsDpyAttributeColorBpcValue)
+                (paramsHead->colorBpcSpecified ?
+                 headModeSetConfig->colorBpc :
+                 headModeSetConfig->maxColorBpc);
     }
 
     return NV_TRUE;

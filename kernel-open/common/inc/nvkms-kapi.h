@@ -439,6 +439,13 @@ struct NvKmsKapiHeadModeSetConfig {
      * preference" -- NVKMS chooses based on its own heuristics.
      */
     NvU32 colorBpc;
+
+    /*!
+     * Upper bound for the output color bit depth NVKMS may choose when
+     * colorBpc is NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN. Maps to
+     * NvKmsDpyAttributeColorBpcValue; ..._UNKNOWN means no limit.
+     */
+    NvU32 maxColorBpc;
 };
 
 struct NvKmsKapiHeadRequestedConfig {

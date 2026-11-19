@@ -490,6 +490,7 @@ static void DpyPostColorFormatOrRangeSetEvo(NVDpyEvoPtr pDpyEvo)
                                               pApiHeadState->attributes.color.colorimetry,
                                               pDpyEvo->requestedColorFormat,
                                               NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN,
+                                              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN,
                                               pDpyEvo->requestedColorRange,
                                               &colorFormat,
                                               &colorBpc,

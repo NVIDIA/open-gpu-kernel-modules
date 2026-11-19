@@ -1668,6 +1668,7 @@ static NvBool GetDpyOutputColor(
                                               colorimetry,
                                               requestedColorFormat,
                                               requestedColorBpc,
+                                              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN,
                                               requestedColorRange,
                                               &pDpyColor->format,
                                               &pDpyColor->bpc,
