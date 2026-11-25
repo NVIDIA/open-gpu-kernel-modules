@@ -88,6 +88,13 @@ struct GpuEngineEventNotificationList
     // Decremented when the thread finishes notification
     //
     volatile NvU32 activeNotifyThreads;
+
+    //
+    // Set when a deferred notification of this list has been queued to the
+    // GPU work item thread and has not started running yet. Only used for
+    // the HOST list, see engineNonStallIntrNotify().
+    //
+    volatile NvU32 bDeferredNotifyQueued;
 };
 
 static NV_STATUS _insertEventNotification
@@ -448,13 +455,80 @@ static NV_STATUS _gpuEngineEventNotificationListNotify
     return status;
 }
 
+//
+// Work item that sends the HOST non-stall notifications deferred from the ISR.
+// Runs on the per-GPU work item kthread: preemptible, with interrupts enabled.
+//
+static void
+_engineNonStallIntrNotifyHostWorkItem(NvU32 gpuInstance, void *pParams)
+{
+    OBJGPU *pGpu = gpumgrGetGpu(gpuInstance);
+    GpuEngineEventNotificationList *pEventNotificationList;
+
+    if (pGpu == NULL)
+        return;
+
+    pEventNotificationList =
+        pGpu->engineNonstallIntrEventNotifications[RM_ENGINE_TYPE_HOST];
+    if (pEventNotificationList == NULL)
+        return;
+
+    //
+    // Clear the flag before walking the list. An interrupt that arrives while
+    // the walk is in progress queues another work item, so no notification is
+    // lost; at worst one extra walk is done.
+    //
+    portAtomicSetU32(&pEventNotificationList->bDeferredNotifyQueued, 0);
+    (void)_gpuEngineEventNotificationListNotify(pGpu, pEventNotificationList, 0);
+}
+
 NV_STATUS
 engineNonStallIntrNotify(OBJGPU *pGpu, RM_ENGINE_TYPE rmEngineId)
 {
+    GpuEngineEventNotificationList *pEventNotificationList;
+
     NV_ASSERT_OR_RETURN(rmEngineId < NV_ARRAY_ELEMENTS(pGpu->engineNonstallIntrEventNotifications),
                         NV_ERR_INVALID_ARGUMENT);
-    return _gpuEngineEventNotificationListNotify(pGpu,
-        pGpu->engineNonstallIntrEventNotifications[rmEngineId], 0);
+
+    pEventNotificationList = pGpu->engineNonstallIntrEventNotifications[rmEngineId];
+
+    //
+    // With bDefaultNonstallNotify (bug 1866491), the HOST notifier is fired
+    // for every non-stall interrupt of every host-driven engine. The HOST list
+    // holds one node per FIFO_EVENT_MTHD notification registered by any client
+    // on this GPU (e.g. one per VkQueue for Vulkan), so walking it in hard IRQ
+    // context costs time linear in the number of clients, on every interrupt,
+    // with interrupts disabled and the global OS event spinlock (event_spinlock
+    // of the control device) taken for every node. Under sustained interrupt
+    // load this keeps the CPU that services the vector in hard IRQ context
+    // almost continuously and leads to RCU stalls and soft lockups.
+    //
+    // In hard IRQ context, only mark the HOST list pending and defer the walk
+    // to the GPU work item thread. Back-to-back interrupts coalesce into one
+    // walk. The per-engine lists (GR, CE, ...) are left on the ISR path.
+    //
+    if ((rmEngineId == RM_ENGINE_TYPE_HOST) &&
+        (pEventNotificationList != NULL) &&
+        osIsISR())
+    {
+        if (portAtomicCompareAndSwapU32(&pEventNotificationList->bDeferredNotifyQueued, 1, 0))
+        {
+            if (osQueueWorkItem(pGpu, _engineNonStallIntrNotifyHostWorkItem, NULL,
+                                (OsQueueWorkItemFlags){0}) != NV_OK)
+            {
+                //
+                // Could not queue the work item (e.g. atomic allocation
+                // failed): fall back to notifying synchronously so that no
+                // notification is lost.
+                //
+                portAtomicSetU32(&pEventNotificationList->bDeferredNotifyQueued, 0);
+                return _gpuEngineEventNotificationListNotify(pGpu, pEventNotificationList, 0);
+            }
+        }
+        return NV_OK;
+    }
+
+    return _gpuEngineEventNotificationListNotify(pGpu, pEventNotificationList, 0);
 }
 
 NV_STATUS
