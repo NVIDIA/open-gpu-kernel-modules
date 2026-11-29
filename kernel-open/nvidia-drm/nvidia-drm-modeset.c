@@ -758,6 +758,27 @@ static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc)
     nv_drm_free(nv_flip);
 }
 
+static bool nv_drm_cursor_moved(struct drm_crtc *crtc,
+                                nv_drm_atomic_state_base_t *state)
+{
+    const struct drm_plane_state *old_cursor, *new_cursor;
+
+    if (crtc->cursor == NULL) {
+        return false;
+    }
+
+    old_cursor = drm_atomic_get_old_plane_state(state, crtc->cursor);
+    if (old_cursor == NULL || old_cursor->crtc != crtc ||
+        old_cursor->fb == NULL) {
+        return false;
+    }
+
+    new_cursor = crtc->cursor->state;
+    return new_cursor->crtc == crtc && new_cursor->fb == old_cursor->fb &&
+           (new_cursor->crtc_x != old_cursor->crtc_x ||
+            new_cursor->crtc_y != old_cursor->crtc_y);
+}
+
 int nv_drm_atomic_commit(struct drm_device *dev,
                          nv_drm_atomic_state_base_t *state,
                          bool nonblock)
@@ -894,10 +915,27 @@ int nv_drm_atomic_commit(struct drm_device *dev,
              * current flip.
              */
             if (nv_new_crtc_state->nv_flip->event != NULL) {
+                bool vblank_ref = false;
+
+                /*
+                 * Cursor moves can complete without a layer flip. Keep
+                 * the vblank source active across a stream of moves so
+                 * completion events carry the last vblank's timing.
+                 */
+                if (nv_drm_vblank_module_param &&
+                    crtc_state->active && crtc->state->active &&
+                    !nv_new_crtc_state->req_config.modeSetConfig.vrrEnabled &&
+                    nv_drm_cursor_moved(crtc, state)) {
+                    vblank_ref = drm_crtc_vblank_get(crtc) == 0;
+                }
+
                 spin_lock(&dev->event_lock);
                 nv_drm_crtc_send_vblank_event(crtc,
                                            nv_new_crtc_state->nv_flip->event);
                 spin_unlock(&dev->event_lock);
+                if (vblank_ref) {
+                    drm_crtc_vblank_put(crtc);
+                }
             }
 
             nv_drm_free(nv_new_crtc_state->nv_flip);
