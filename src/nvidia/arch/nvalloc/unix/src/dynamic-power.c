@@ -86,6 +86,7 @@
 #include <pex.h>
 #include <acpidsmguids.h>
 #include "kernel/gpu/intr/intr.h"
+#include "jt.h"
 
 #include <gpu/mem_sys/kern_mem_sys.h>
 #include <gpu/subdevice/subdevice.h>
@@ -2513,6 +2514,27 @@ NV_STATUS RmGcxPowerManagement(
             }
 
             status = RmPowerManagement(pGpu, NV_PM_ACTION_STANDBY);
+
+            // FBSR has saved the framebuffer. On an MSHYB JT platform,
+            // request deferred GC6 without JT/NVSR self-refresh (EGNS).
+            // The platform AML handles the deferred power sequence.
+            if ((status == NV_OK) && bIsDynamicPM && bCanUseGc6 &&
+                pGpu->acpiMethodData.jtMethodData.bSBIOSCaps &&
+                FLD_TEST_DRF(_JT_FUNC, _CAPS, _MSHYB_ENABLED, _TRUE,
+                             pGpu->acpiMethodData.jtMethodData.jtCaps))
+            {
+                NV_STATUS jtStatus;
+                NvU32     deferCmd = 0x134c01;
+
+                jtStatus = osGC6PowerControl(pGpu, deferCmd, NULL);
+                if (jtStatus != NV_OK)
+                {
+                    NV_PRINTF(LEVEL_ERROR,
+                              "JT deferred GC6 request failed: 0x%x\n",
+                              jtStatus);
+                }
+            }
+
             pGpu->setProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERING, NV_FALSE);
 
             if (status == NV_OK)
