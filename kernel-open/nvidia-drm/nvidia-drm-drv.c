@@ -2501,6 +2501,13 @@ void nv_drm_suspend_resume(NvBool suspend)
         }
 
         if (suspend) {
+            if (nv_drm_vblank_module_param) {
+                struct drm_crtc *crtc;
+
+                nv_drm_for_each_crtc(crtc, dev) {
+                    nv_drm_set_flip_vblank_stopped(to_nv_crtc(crtc), true);
+                }
+            }
             drm_kms_helper_poll_disable(dev);
 #if defined(NV_DRM_FBDEV_AVAILABLE)
             drm_fb_helper_set_suspend_unlocked(dev->fb_helper, 1);

@@ -38,6 +38,7 @@
 #endif
 
 #include <drm/drm_crtc.h>
+#include <linux/workqueue.h>
 
 #include "nvtypes.h"
 #include "nvkms-kapi.h"
@@ -60,6 +61,13 @@ struct nv_drm_crtc {
      * timestamp is stale.
      */
     bool vblank_intr_fired;
+
+    /* Hardware-complete flip waiting for scanout feedback; event_lock. */
+    struct nv_drm_flip *held_flip;
+    struct delayed_work flip_vblank_timeout;
+    u64 held_vblank_seq;
+    unsigned long held_vblank_deadline;
+    bool flip_vblank_stopped;
 
     /**
      * @flip_list:
@@ -121,6 +129,9 @@ struct nv_drm_flip {
      * update.
      */
     uint32_t pending_events;
+    ktime_t submitted_at;
+    s64 half_frame_ns;
+    bool vblank_ref;
 
     /**
      * @list_entry:
@@ -171,6 +182,8 @@ struct nv_drm_crtc_state {
      * nv_drm_atomic_crtc_destroy_state().
      */
     struct nv_drm_flip *nv_flip;
+    bool primary_request_checked;
+    bool primary_requested;
 
     enum nv_drm_transfer_function regamma_tf;
     struct drm_property_blob *regamma_lut;

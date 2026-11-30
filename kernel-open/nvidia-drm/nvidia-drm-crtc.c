@@ -32,6 +32,7 @@
 #include "nvidia-drm-utils.h"
 #include "nvidia-drm-fb.h"
 #include "nvidia-drm-format.h"
+#include "nvidia-drm-modeset.h"
 #include "nv_drm_common_ioctl.h"
 
 #if defined(NV_DRM_HAS_COLOROP)
@@ -2441,10 +2442,19 @@ static const struct drm_plane_helper_funcs nv_plane_helper_funcs = {
     .atomic_check   = nv_drm_plane_atomic_check,
 };
 
+static void nv_drm_vblank_disable_fn(void *t);
+
 static void nv_drm_crtc_destroy(struct drm_crtc *crtc)
 {
     struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 
+    if (nv_drm_vblank_module_param) {
+        nv_drm_set_flip_vblank_stopped(nv_crtc, true);
+        cancel_delayed_work_sync(&nv_crtc->flip_vblank_timeout);
+        if (nv_crtc->vblankIntrCallback != NULL) {
+            nv_drm_vblank_disable_fn(nv_crtc);
+        }
+    }
     drm_crtc_cleanup(crtc);
 
     nv_drm_free(nv_crtc);
@@ -3287,6 +3297,7 @@ static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
     struct drm_crtc *crtc = &nv_crtc->base;
     struct drm_device *dev = crtc->dev;
     unsigned long irqflags;
+    bool handled;
 
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
 
@@ -3307,12 +3318,16 @@ static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
 
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
-    drm_handle_vblank(crtc->dev, drm_crtc_index(crtc));
+    handled = drm_handle_vblank(dev, drm_crtc_index(crtc));
 
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
     /* Mark that a vblank interrupt has fired */
     nv_crtc->vblank_intr_fired = true;
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+
+    if (handled && param2 != 0) {
+        nv_drm_complete_held_flip(nv_crtc, false);
+    }
 }
 
 static void nv_drm_vblank_enable_fn(void *t)
@@ -3333,9 +3348,9 @@ static void nv_drm_vblank_enable_fn(void *t)
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
     if (nv_crtc->vblankIntrCallback == NULL) {
-        nv_crtc->vblankIntrCallback =
+        WRITE_ONCE(nv_crtc->vblankIntrCallback,
             nvKms->registerVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
-                nv_drm_crtc_vblank_callback, (NvU64)(NvUPtr)nv_crtc);
+                nv_drm_crtc_vblank_callback, (NvU64)(NvUPtr)nv_crtc));
     }
 
     mutex_unlock(&nv_crtc->vblank_q_lock);
@@ -3351,9 +3366,12 @@ static void nv_drm_vblank_disable_fn(void *t)
     mutex_lock(&nv_crtc->vblank_q_lock);
 
     if (nv_crtc->vblankIntrCallback != NULL) {
+        struct NvKmsKapiVblankIntrCallback *callback = nv_crtc->vblankIntrCallback;
+
+        WRITE_ONCE(nv_crtc->vblankIntrCallback, NULL);
+        nv_drm_complete_held_flip(nv_crtc, true);
         nvKms->unregisterVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
-            nv_crtc->vblankIntrCallback);
-        nv_crtc->vblankIntrCallback = NULL;
+            callback);
     }
 
     /* Clear timestamp and flag when callback is actually unregistered */
@@ -3397,6 +3415,7 @@ static struct drm_crtc *__nv_drm_crtc_create(struct nv_drm_device *nv_dev,
     nv_crtc->last_vblank_time = 0;
 #endif
     INIT_LIST_HEAD(&nv_crtc->flip_list);
+    INIT_DELAYED_WORK(&nv_crtc->flip_vblank_timeout, nv_drm_flip_vblank_timeout);
     spin_lock_init(&nv_crtc->flip_list_lock);
     mutex_init(&nv_crtc->vblank_q_lock);
     nv_crtc->modeset_permission_filep = NULL;
