@@ -33,6 +33,8 @@
 
 #define __NVKMS_KAPI_H__
 
+#define NVKMS_KAPI_VERSION_STRING NV_VERSION_STRING " (KAPI vblank-1)"
+
 #define NVKMS_KAPI_MAX_HEADS           4
 
 #define NVKMS_KAPI_MAX_CONNECTORS     16
@@ -509,6 +511,7 @@ struct NvKmsKapiEventDynamicDisplayConnected {
 struct NvKmsKapiEventFlipOccurred {
     NvU32 head;
     NvU32 layer;
+    NvU64 latchGpuTimeNs;
 };
 
 struct NvKmsKapiDpyCRC32 {
@@ -548,6 +551,8 @@ struct NvKmsKapiAllocateDeviceParams {
     void *privateData;
     /* [IN] Event callback */
     void (*eventCallback)(const struct NvKmsKapiEvent *event);
+    /* [IN] Read latch timestamps from window completion notifiers. */
+    NvBool trackFlipTimestamps;
 };
 
 struct NvKmsKapiDynamicDisplayParams {

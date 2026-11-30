@@ -80,6 +80,8 @@ kheadHandleRgSemIntr_v04_01
     {
         if (*pHeadIntrMask & headIntr_RgSem(rgSemIndex))
         {
+            NvU32 line, frame, raster = 0;
+
             intr = DRF_IDX_DEF(_PDISP, _FE_EVT_STAT_HEAD_TIMING, _RG_SEM, rgSemIndex, _RESET);
 
             osDispService(NV_PDISP_FE_EVT_STAT_HEAD_TIMING(pKernelHead->PublicId), intr);
@@ -92,7 +94,13 @@ kheadHandleRgSemIntr_v04_01
             params.headId   = pKernelHead->PublicId;
             params.rgSemId  = rgSemIndex;
 
-            kdispNotifyEvent(pGpu, pKernelDisplay, NVC370_NOTIFIERS_RG_SEM_NOTIFICATION, &params, sizeof(params), 0, 0);
+            if (kdispReadRgLineCountAndFrameCount_HAL(pGpu, pKernelDisplay,
+                    pKernelHead->PublicId, &line, &frame) == NV_OK &&
+                line <= 0x7fffU) {
+                raster = NVC370_RG_SEM_RASTER_VALID | (line << 16) | frame;
+            }
+            kdispNotifyEvent(pGpu, pKernelDisplay, NVC370_NOTIFIERS_RG_SEM_NOTIFICATION,
+                             &params, sizeof(params), raster, 0);
         }
     }
 }

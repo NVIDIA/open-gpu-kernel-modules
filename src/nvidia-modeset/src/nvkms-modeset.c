@@ -2473,6 +2473,14 @@ KickoffModesetUpdateState(
         }
     }
 
+    for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+
+        if (head != NV_INVALID_HEAD && pDispEvo->apiHeadState[apiHead].rgSemaInfo.configured) {
+            nvRmSetRgCapture(pDispEvo, head, TRUE);
+        }
+    }
+
     nvDoIMPUpdateEvo(pDispEvo,
                      &modesetUpdateState->updateState);
 
@@ -3033,73 +3041,6 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
     nvHdmiFrlSetConfig(pDispEvo, head);
 }
 
-/*!
- * Calculate time offset from RG semaphore trigger line to first active line.
- *
- * DRM core expects vblank timestamps to correspond to the "physical top
- * of the display", which is the first active/visible scan line appears
- * (See the comment in drm_vblank.c). This calculation determines the time
- * difference between when the RG semaphore triggers a vblank interrupt
- * and when the first active/visible scan line appears.
- *
- * @param[in] pDispEvo      Display EVO pointer
- * @param[in] apiHead       API head number
- * @param[in] rgTriggerLine Raster line where RG semaphore triggers interrupt
- */
-static void CalculateRgTriggerToActiveLineOffset(NVDispEvoPtr pDispEvo,
-                                                 NvU32 apiHead,
-                                                 NvU16 rgTriggerLine)
-{
-    NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
-    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
-    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-    const NVHwModeTimingsEvo *pTimings = &pHeadState->timings;
-    NvU32 linesToFirstActive = 0;
-    NvU32 firstActiveLine = pTimings->rasterBlankEnd.y + 1;
-    NvU64 lineTimeNs = 0;
-
-    pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs = 0;
-
-    /*
-     * Timing must be valid at this point - this function is only called
-     * during modeset (after timing validation) or registration (when head
-     * is active with valid timing).
-     */
-    nvAssert(pTimings->pixelClockHz != 0 && pTimings->rasterSize.x != 0);
-
-    /* rgTriggerLine must be in blanking region. */
-    nvAssert(rgTriggerLine <= pTimings->rasterBlankEnd.y ||
-             (rgTriggerLine >= pTimings->rasterBlankStart.y && rgTriggerLine < pTimings->rasterSize.y));
-
-    // Calculate number of lines from RG trigger line to first active line
-    if (rgTriggerLine <= pTimings->rasterBlankEnd.y) {
-        // Trigger line is in vsync or vertical back porch (0 to rasterBlankEnd.y)
-        linesToFirstActive = firstActiveLine - rgTriggerLine;
-    } else if (rgTriggerLine >= pTimings->rasterBlankStart.y && rgTriggerLine < pTimings->rasterSize.y) {
-        // Trigger line is in vertical front porch (rasterBlankStart.y to rasterSize.y - 1)
-        linesToFirstActive = (pTimings->rasterSize.y - rgTriggerLine) + firstActiveLine;
-    }
-
-    /*
-     * Calculate time per line in nanoseconds:
-     *   lineTimeNs = (horizontal_pixels * 1,000,000,000) / pixel_clock_hz
-     *
-     * Overflow safety: rasterSize.x (NvU16 max 65535) * 1 billion = ~65 trillion,
-     * which fits easily in NvU64 (max ~18 quintillion).
-     *
-     * Precision: Integer division truncation is sub-nanosecond per line.
-     * Example for 8K@60Hz (rasterSize.x=8200, pixelClock=2376000000 Hz):
-     * 8200 * 1e9 / 2.376e9 = 3451.178 ns, truncated to 3451 ns (error
-     * ~0.18 ns/line). Accumulated over vertical blanking lines (~45-180),
-     * total error is tens of nanoseconds - negligible for vblank timestamp
-     * purposes.
-     */
-    lineTimeNs = ((NvU64)pTimings->rasterSize.x * 1000000000ULL) / pTimings->pixelClockHz;
-
-    // Calculate total offset in nanoseconds
-    pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs = (NvU64)linesToFirstActive * lineTimeNs;
-}
-
 static void SetupVBlankRgSemaphoreForApiHead(
     NVDispEvoPtr pDispEvo,
     NvU32 apiHead,
@@ -3111,7 +3052,7 @@ static void SetupVBlankRgSemaphoreForApiHead(
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     NVEvoDmaPtr pDma = &pDevEvo->rgSemaDma[head].dma;
     NVSurfaceDescriptor *pSurfaceDesc = NULL;
-    NvU16 rasterLine = pHeadState->timings.rasterBlankStart.y;
+    NvU16 rasterLine = pHeadState->timings.rasterBlankEnd.y + 1;
 
     /* Check if already configured */
     if (pApiHeadState->rgSemaInfo.configured) {
@@ -3128,9 +3069,6 @@ static void SetupVBlankRgSemaphoreForApiHead(
     nvAssert(pDma->memoryHandle != 0);
 
     pSurfaceDesc = &pDma->surfaceDesc;
-
-    /* Calculate time offset to adjust timestamp to first active raster line */
-    CalculateRgTriggerToActiveLineOffset(pDispEvo, apiHead, rasterLine);
 
     /* Update GPU-CPU time difference for accurate timestamp conversion */
     nvUpdateGpuCpuTimeDiff(pDevEvo);
@@ -3175,6 +3113,7 @@ static void DisableVBlankRgSemaphoreInterrupt(NVDispEvoPtr pDispEvo,
      * If caller passed NULL for pUpdateState, use a local one and handle
      * everything internally (batch and kickoff).
      */
+    nvRmSetRgCapture(pDispEvo, head, FALSE);
     if (pUpdateState == NULL) {
         pUpdateState = &localUpdateState;
     }
@@ -4647,6 +4586,7 @@ nvApiHeadRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
             NVEvoUpdateState updateState = { };
 
             SetupVBlankRgSemaphoreForApiHead(pDispEvo, apiHead, head, &updateState);
+            nvRmSetRgCapture(pDispEvo, head, TRUE);
 
             if (!nvIsUpdateStateEmpty(pDispEvo->pDevEvo, &updateState)) {
                 nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);

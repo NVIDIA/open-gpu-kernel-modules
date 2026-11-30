@@ -402,6 +402,12 @@ failed:
  */
 static void KmsFreeDevice(struct NvKmsKapiDevice *device)
 {
+    if (device->trackFlipTimestamps) {
+        nvkms_sema_down(device->pSema);
+        device->notifierTimingClosed = NV_TRUE;
+        nvkms_sema_up(device->pSema);
+    }
+
     /* Free notifier and semaphore memory */
 
     nvKmsKapiFreeNisoSurface(device, &device->semaphore);
@@ -966,6 +972,7 @@ static struct NvKmsKapiDevice* AllocateDevice
 
     device->privateData = params->privateData;
     device->eventCallback = params->eventCallback;
+    device->trackFlipTimestamps = params->trackFlipTimestamps;
 
     return device;
 
@@ -3044,8 +3051,7 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
          * only validated configuration is expected
          * to commit.
          */
-        device->layerState[head][layer].
-            currFlipNotifierIndex = nextIndex;
+        device->layerState[head][layer].currFlipNotifierIndex = nextIndex;
     }
 
     return NV_TRUE;
@@ -3252,8 +3258,20 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
          * only validated configuration is expected
          * to commit.
          */
-        device->layerState[head][NVKMS_MAIN_LAYER].
-            currFlipNotifierIndex = nextIndex;
+        if (device->trackFlipTimestamps) {
+            nvkms_sema_down(device->pSema);
+            device->primaryLatchPending[head] =
+                !device->notifierTimingClosed && layerConfig->surface != NULL;
+            if (device->primaryLatchPending[head]) {
+                nvKmsResetNotifier(
+                    NVKMS_KAPI_NOTIFIER_INDEX(head, NVKMS_MAIN_LAYER, nextIndex),
+                    device->notifier.pLinearAddress);
+            }
+        }
+        device->layerState[head][NVKMS_MAIN_LAYER].currFlipNotifierIndex = nextIndex;
+        if (device->trackFlipTimestamps) {
+            nvkms_sema_up(device->pSema);
+        }
     }
 
     return NV_TRUE;
@@ -3887,6 +3905,32 @@ static NvBool ApplyModeSetConfig(
     return KmsFlip(device, requestedConfig, replyConfig, commit);
 }
 
+static NvU64 ReadFlipLatchTimestamp(struct NvKmsKapiDevice *device,
+                                    NvU32 head, NvU32 layer)
+{
+    struct nvKmsParsedNotifier notifier = { };
+
+    if (!device->trackFlipTimestamps || head >= device->numHeads ||
+        layer != NVKMS_MAIN_LAYER) {
+        return 0;
+    }
+
+    nvkms_sema_down(device->pSema);
+    if (!device->notifierTimingClosed && device->primaryLatchPending[head]) {
+        const NvU32 slot = device->layerState[head][layer].currFlipNotifierIndex;
+
+        nvKmsParseNotifier(NVKMS_KAPI_NOTIFIER_INDEX(head, layer, slot),
+                           device->notifier.pLinearAddress, &notifier);
+        if (notifier.timeStampValid) {
+            device->primaryLatchPending[head] = NV_FALSE;
+        }
+    }
+    nvkms_sema_up(device->pSema);
+
+    return notifier.status == NVKMS_NOTIFIER_STATUS_BEGUN &&
+           notifier.timeStampValid && !notifier.tearing ? notifier.timeStamp : 0;
+}
+
 /*
  * This executes without the nvkms_lock held. The lock will be grabbed
  * during the kapi dispatching contained in this function.
@@ -3957,6 +4001,9 @@ void nvKmsKapiHandleEventQueueChange
                     kmsEventParams.reply.event.u.flipOccurred.head;
                 kapiEvent.u.flipOccurred.layer =
                     kmsEventParams.reply.event.u.flipOccurred.layer;
+                kapiEvent.u.flipOccurred.latchGpuTimeNs =
+                    ReadFlipLatchTimestamp(device, kapiEvent.u.flipOccurred.head,
+                                           kapiEvent.u.flipOccurred.layer);
                 break;
             default:
                 continue;
@@ -4184,8 +4231,8 @@ NvBool nvKmsKapiGetFunctionsTableInternal
         return NV_FALSE;
     }
 
-    if (nvkms_strcmp(funcsTable->versionString, NV_VERSION_STRING) != 0) {
-        funcsTable->versionString = NV_VERSION_STRING;
+    if (nvkms_strcmp(funcsTable->versionString, NVKMS_KAPI_VERSION_STRING) != 0) {
+        funcsTable->versionString = NVKMS_KAPI_VERSION_STRING;
         return NV_FALSE;
     }
 

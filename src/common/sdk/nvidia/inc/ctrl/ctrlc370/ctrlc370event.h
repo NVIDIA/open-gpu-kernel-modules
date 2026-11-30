@@ -45,6 +45,11 @@ typedef struct NVC370_RG_SEM_NOTIFICATION_PARAMS {
     NvU32 rgSemId;
 } NVC370_RG_SEM_NOTIFICATION_PARAMS;
 
+/* Optional scan position in the kernel callback's Data argument. */
+#define NVC370_RG_SEM_RASTER_VALID    (0x80000000U)
+#define NVC370_RG_SEM_RASTER_LINE(c)  (((c) >> 16) & 0x7fffU)
+#define NVC370_RG_SEM_RASTER_FRAME(c) ((c) & 0xffffU)
+
 /* NVC370_SUBDEVICE_XX event-related control commands and parameters */
 
 /*

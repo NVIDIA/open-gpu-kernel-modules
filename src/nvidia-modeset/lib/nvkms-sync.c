@@ -132,6 +132,8 @@ static void ParseNotifierFourWordNVDisplay(const void *in,
 
     out->presentCount =
         DRF_VAL(_DISP, _NOTIFIER__0, _PRESENT_COUNT, notif0);
+    out->tearing =
+        FLD_TEST_DRF(_DISP, _NOTIFIER__0, _FLIP_TYPE, _IMMEDIATE, notif0);
 
     GetNotifierTimeStamp(notif,
                          NV_DISP_NOTIFIER__2,

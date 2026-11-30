@@ -2059,7 +2059,6 @@ typedef struct _NVDispApiHeadStateEvoRec {
 #define NVKMS_VBLANK_INTR_SEMAPHORE_INDEX (NVKMS_MAX_RG_SEMAPHORES_PER_HEAD - 1)
 
     struct {
-        NvU64 triggerToActiveOffsetNs; /* Offset from RG trigger to first active line (nanoseconds) */
         NvBool configured : 1;
     } rgSemaInfo;
 
@@ -2229,6 +2228,11 @@ typedef struct _NVDispEvoRec {
      * Indexed by apiHead.
      */
     NVListRec rgInterruptCallbackList[NVKMS_MAX_HEADS_PER_DISP];
+    struct {
+        /* Odd while capture is enabled; lives across core reinitialization. */
+        NvU32 generation;
+        NvU64 gpuTimeAtEnable;
+    } rgCapture[NV_MAX_HEADS];
     /* Cross-head RG semaphore event notification (shared by all API heads) */
     NvU32 rmRgInterruptCallbackHandle;
     NVOS10_EVENT_KERNEL_CALLBACK_EX rgInterruptEventCallback;
@@ -2298,9 +2302,6 @@ typedef struct _NVVBlankCallbackRec {
     void *pUserData;
     NvU32 apiHead;
 } NVVBlankCallbackRec;
-
-typedef void (*NVRgInterruptCallbackProc)(NvU64 clientData,
-                                          NvU64 timestamp);
 
 typedef struct _NVRgInterruptCallbackRec {
     NVListRec rgInterruptCallbackListEntry;

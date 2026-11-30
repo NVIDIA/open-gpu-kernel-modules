@@ -198,8 +198,7 @@ static void nv_drm_event_callback(const struct NvKmsKapiEvent *event)
         case NVKMS_EVENT_TYPE_FLIP_OCCURRED:
             nv_drm_handle_flip_occurred(
                 nv_dev,
-                event->u.flipOccurred.head,
-                event->u.flipOccurred.layer);
+                &event->u.flipOccurred);
             break;
         default:
             break;
@@ -861,6 +860,7 @@ static int nv_drm_dev_load(struct drm_device *dev)
 
     allocateDeviceParams.privateData = nv_dev;
     allocateDeviceParams.eventCallback = nv_drm_event_callback;
+    allocateDeviceParams.trackFlipTimestamps = nv_drm_vblank_module_param;
 
     pDevice = nvKms->allocateDevice(&allocateDeviceParams);
 

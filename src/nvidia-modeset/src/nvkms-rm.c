@@ -1858,7 +1858,7 @@ static void ReceiveCpEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
 
 NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
                             NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
-                            struct nvkms_ref_ptr *ref_ptr,
+                            void *arg,
                             NvU32 parentHandle,
                             NvU32 eventHandle,
                             Callback5ArgVoidReturn func,
@@ -1867,7 +1867,7 @@ NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
     NV0005_ALLOC_PARAMETERS allocEventParams = { 0 };
 
     cb->func = func;
-    cb->arg = ref_ptr;
+    cb->arg = arg;
 
     allocEventParams.hParentClient = nvEvoGlobal.clientHandle;
     allocEventParams.hClass        = NV01_EVENT_KERNEL_CALLBACK_EX;
@@ -5352,107 +5352,105 @@ void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
 }
 
 
-static NvU64 GetVblankTimestamp(NVDispEvoPtr pDispEvo, NvU32 apiHead)
+static NvU64 ReadRgTimestamp(const NVDevEvoRec *pDevEvo, NvU32 head)
 {
-    NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
-    NVEvoDmaPtr pDma;
-    volatile const NvGpuSemaphore *pSema;
-    NvU64 rgHwTimestamp = 0;
-    NvU64 rgCpuTimestamp = 0;
-    NvU64 adjustedTimestamp = 0;
+    volatile const NvGpuSemaphore *sema;
+    NvU32 hi, lo;
 
-    if (head == NV_INVALID_HEAD) {
+    if (!pDevEvo->rgSemaDmaAvailable || head >= pDevEvo->numHeads) {
         return 0;
     }
-
-    pDma = &pDevEvo->rgSemaDma[head].dma;
-    if (pDma->memoryHandle == 0 ||
-        (!pDma->surfaceDesc.bValid && pDma->surfaceDesc.ctxDmaHandle == 0)) {
+    sema = pDevEvo->rgSemaDma[head].dma.cpuAddress;
+    if (sema == NULL) {
         return 0;
     }
-
-    pSema = (volatile const NvGpuSemaphore *)(pDma->cpuAddress);
-    if (pSema == NULL) {
-        return 0;
-    }
-
-    /*
-     * RG timestamp cannot be converted with invalid gpuCpuTimeDiff value '0'.
-     * In this case, return 0 to indicate an invalid timestamp to client. (DRM
-     * can fall back to use best estimate by ktime_get())
-     */
-    if (pDevEvo->gpuCpuTimeDiff == 0) {
-        return 0;
-    }
-
-    /*
-     * Convert RG timestamp to CPU timestamp:
-     * - Read the RG semaphore timestamp (gpu timer domain)
-     * - Subtract the gpu to cpu time diff to convert to CPU time domain
-     */
-    rgHwTimestamp = ((NvU64)pSema->timeStamp.nanoseconds[1] << 32) |
-                    (NvU64)pSema->timeStamp.nanoseconds[0];
-    rgCpuTimestamp = rgHwTimestamp - pDevEvo->gpuCpuTimeDiff;
-
-    /*
-     * Adjust timestamp from RG trigger line to first active line (top of display).
-     * DRM core expects vblank timestamps to correspond to the "physical top of display"
-     * which is the first active/visible line, not the RG semaphore trigger line.
-     */
-    adjustedTimestamp = rgCpuTimestamp + pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs;
-
-    return adjustedTimestamp;
+    hi = sema->timeStamp.nanoseconds[1];
+    lo = sema->timeStamp.nanoseconds[0];
+    return hi == (NvU32)sema->timeStamp.nanoseconds[1] ? ((NvU64)hi << 32) | lo : 0;
 }
 
-static void RgVBlankDeferredWork(void *dataPtr, NvU32 dataU32)
+/*
+ * Arm before submitting the update: the first raster can fire during kickoff.
+ * Deferred work takes nvkms_lock and cannot observe the update half-applied.
+ */
+void nvRmSetRgCapture(NVDispEvoPtr pDispEvo, NvU32 head, NvBool enable)
 {
-    NVDispEvoPtr pDispEvo = dataPtr;
-    NvU32 notifiedHead = ((dataU32 >> 8) & 0xff);
-    NvU32 notifiedRgSem = (dataU32 & 0xff);
-    NvU32 apiHead;
-    NvU64 vblankTimestamp;
-    NVRgInterruptCallbackRec *pCallbackRec;
+    NvU32 *generation = &pDispEvo->rgCapture[head].generation;
+    const NvU32 current = __atomic_load_n(generation, __ATOMIC_RELAXED);
 
-    if (notifiedRgSem != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX) {
+    if ((current & 1U) == (enable ? 1U : 0U) ||
+        (enable && pDispEvo->rmRgInterruptCallbackHandle == 0)) {
         return;
     }
+    if (enable) {
+        /* Do not credit a late IRQ for the sample left by the old mode. */
+        pDispEvo->rgCapture[head].gpuTimeAtEnable =
+            ReadRgTimestamp(pDispEvo->pDevEvo, head);
+    }
+    __atomic_add_fetch(generation, 1, __ATOMIC_ACQ_REL);
+}
 
-    // Find the apiHead that uses this hwHead
-    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-        if (nvGetPrimaryHwHead(pDispEvo, apiHead) == notifiedHead) {
-            // Check if there are any callbacks registered for this apiHead
-            if (!nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead])) {
-                break;
-            }
+static void RgVBlankDeferredWork(void *data, NvU32 head, NvU32 generation,
+                                  NvU32 raster, NvU64 gpuTimeNs)
+{
+    NVDispEvoPtr pDispEvo = data;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    const NvS64 gpuCpuTimeDiff = pDevEvo->gpuCpuTimeDiff;
+    NvU64 cpuTimeNs = gpuTimeNs && gpuCpuTimeDiff ? gpuTimeNs - gpuCpuTimeDiff : 0;
+    NvU32 count = 0;
+
+    if (generation != __atomic_load_n(&pDispEvo->rgCapture[head].generation,
+                                       __ATOMIC_ACQUIRE) ||
+        (gpuTimeNs != 0 && gpuTimeNs <= pDispEvo->rgCapture[head].gpuTimeAtEnable)) {
+        return;
+    }
+    if (gpuTimeNs != 0 && (raster & NVC370_RG_SEM_RASTER_VALID)) {
+        const NVHwModeTimingsEvo *timings = &pDispEvo->headState[head].timings;
+        const NvU32 line = NVC370_RG_SEM_RASTER_LINE(raster);
+
+        /* An old IRQ serviced during the next blank cannot identify its frame. */
+        if (line > timings->rasterBlankEnd.y && line < timings->rasterBlankStart.y) {
+            count = NVC370_RG_SEM_RASTER_FRAME(raster) + 1;
         }
     }
 
-    if (apiHead >= NVKMS_MAX_HEADS_PER_DISP) {
-        return;
-    }
+    for (NvU32 apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        NVRgInterruptCallbackRec *callback;
 
-    // Call ALL registered callbacks for this apiHead
-    vblankTimestamp = GetVblankTimestamp(pDispEvo, apiHead);
-    nvListForEachEntry(pCallbackRec, &pDispEvo->rgInterruptCallbackList[apiHead],
-                       rgInterruptCallbackListEntry) {
-        pCallbackRec->pCallback(pCallbackRec->param, vblankTimestamp);
+        if (nvGetPrimaryHwHead(pDispEvo, apiHead) != head) {
+            continue;
+        }
+        nvListForEachEntry(callback, &pDispEvo->rgInterruptCallbackList[apiHead],
+                           rgInterruptCallbackListEntry) {
+            callback->pCallback(callback->param, cpuTimeNs, gpuTimeNs, count);
+        }
+        break;
     }
 }
 
 static void RgVBlankCallback(void *arg, void *pEventDataVoid,
                              NvU32 hEvent, NvU32 Data, NV_STATUS Status)
 {
-    NVC370_RG_SEM_NOTIFICATION_PARAMS *params =
-        (NVC370_RG_SEM_NOTIFICATION_PARAMS *) pEventDataVoid;
-    NvU32 rgSemData = (((params->headId & 0xff) << 8) | (params->rgSemId & 0xff));
+    NVDispEvoPtr pDispEvo = arg;
+    const NVC370_RG_SEM_NOTIFICATION_PARAMS *params = pEventDataVoid;
+    const NvU32 head = params->headId;
+    NvU32 generation;
+    NvU64 gpuTimeNs;
 
-    (void) nvkms_alloc_timer_with_ref_ptr(
-        RgVBlankDeferredWork, /* callback */
-        arg,                  /* argument (ref_ptr to a NVVBlankIntrCallbackRec) */
-        rgSemData,            /* dataU32 */
-        0);                   /* timeout: schedule the work immediately */
+    if (params->rgSemId != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX ||
+        head >= pDispEvo->pDevEvo->numHeads) {
+        return;
+    }
+    generation = __atomic_load_n(&pDispEvo->rgCapture[head].generation,
+                                  __ATOMIC_ACQUIRE);
+    if (!(generation & 1U)) {
+        return;
+    }
+
+    /* The shared DMA slot can be overwritten before deferred work runs. */
+    gpuTimeNs = ReadRgTimestamp(pDispEvo->pDevEvo, head);
+    nvkms_queue_rg_work(RgVBlankDeferredWork, pDispEvo->ref_ptr,
+                        head, generation, Data, gpuTimeNs);
 }
 
 /*!
@@ -5473,13 +5471,10 @@ NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
     /* Allocate handle */
     handle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
 
-    /*
-     * Register one callback for all heads
-     * Use pDispEvo->ref_ptr (all apiHeads share the same ref_ptr to pDispEvo)
-     */
+    /* Unregistered before freeing the display or RG DMA. */
     if (!nvRmRegisterCallback(pDevEvo,
                               &pDispEvo->rgInterruptEventCallback,
-                              pDispEvo->ref_ptr,
+                              pDispEvo,
                               pDevEvo->displayHandle,
                               handle,
                               RgVBlankCallback,
@@ -5504,6 +5499,7 @@ NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
     if (ret != NVOS_STATUS_SUCCESS) {
         nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
                      "Failed to enable notification, error: 0x%x", ret);
+        nvRmApiFree(nvEvoGlobal.clientHandle, pDevEvo->displayHandle, handle);
         nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
         return FALSE;
     }
@@ -5523,6 +5519,10 @@ void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
     NvU32 ret;
     NvU32 handle;
     NVC370_CTRL_EVENT_SET_NOTIFICATION_PARAMS params = { 0 };
+
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        nvRmSetRgCapture(pDispEvo, head, FALSE);
+    }
 
     /* Check if already unregistered */
     if (pDispEvo->rmRgInterruptCallbackHandle == 0) {

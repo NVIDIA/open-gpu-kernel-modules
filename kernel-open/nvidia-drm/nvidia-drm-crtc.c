@@ -3291,30 +3291,46 @@ failed:
     return ERR_PTR(ret);
 }
 
-static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
+static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2,
+                                       NvU64 gpuTimeNs, NvU32 rasterCount)
 {
     struct nv_drm_crtc *nv_crtc = (void*)(NvUPtr)param1;
     struct drm_crtc *crtc = &nv_crtc->base;
     struct drm_device *dev = crtc->dev;
     unsigned long irqflags;
+    ktime_t time = 0;
     bool handled;
 
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+    if (gpuTimeNs != 0 && gpuTimeNs == nv_crtc->last_rg_gpu_time) {
+        spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+        return;
+    }
 
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
     if (param2 != 0) {
         s64 mono_before, raw_now, mono_after, offset;
+        ktime_t accounted;
 
         /* NVKMS correlates GPU time with MONOTONIC_RAW, not DRM's clock. */
         mono_before = ktime_to_ns(ktime_get());
         raw_now = ktime_to_ns(ktime_get_raw());
         mono_after = ktime_to_ns(ktime_get());
         offset = mono_before + (mono_after - mono_before) / 2 - raw_now;
-        nv_crtc->last_vblank_time = (s64)param2 + offset;
+        time = (s64)param2 + offset;
+        drm_crtc_vblank_count_and_time(crtc, &accounted);
+        if (time <= accounted) {
+            /* A prior unmeasured IRQ may have used a later CPU timestamp. */
+            time = 0;
+        }
+        nv_crtc->last_vblank_time = time;
     } else {
         nv_crtc->last_vblank_time = 0;
     }
 #endif
+    if (gpuTimeNs != 0) {
+        nv_crtc->last_rg_gpu_time = gpuTimeNs;
+    }
 
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
@@ -3325,8 +3341,8 @@ static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
     nv_crtc->vblank_intr_fired = true;
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
-    if (handled && param2 != 0) {
-        nv_drm_complete_held_flip(nv_crtc, false);
+    if (handled && time != 0) {
+        nv_drm_record_scanout(nv_crtc, gpuTimeNs, time, rasterCount);
     }
 }
 
@@ -3341,6 +3357,7 @@ static void nv_drm_vblank_enable_fn(void *t)
 
     /* Clear timestamp and mark as not fired until first real vblank arrives */
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+    nv_crtc->last_rg_gpu_time = 0;
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
     nv_crtc->last_vblank_time = 0;
 #endif
@@ -3369,9 +3386,9 @@ static void nv_drm_vblank_disable_fn(void *t)
         struct NvKmsKapiVblankIntrCallback *callback = nv_crtc->vblankIntrCallback;
 
         WRITE_ONCE(nv_crtc->vblankIntrCallback, NULL);
-        nv_drm_complete_held_flip(nv_crtc, true);
         nvKms->unregisterVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
             callback);
+        nv_drm_complete_held_flip(nv_crtc);
     }
 
     /* Clear timestamp and flag when callback is actually unregistered */

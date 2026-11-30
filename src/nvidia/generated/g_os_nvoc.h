@@ -1398,6 +1398,7 @@ extern void osInitObjOS(struct OBJOS *);
 
 // tells osEventNotification to only issue notifies/events on this subdev
 #define OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV        (0x10000000)
+#define OS_EVENT_NOTIFICATION_INDEX_KERNEL_INFO32      (0x20000000)
 
 // Notify callback action
 #define NV_OS_WRITE_THEN_AWAKEN 0x00000001

@@ -1699,6 +1699,14 @@ NV_STATUS osEventNotificationWithInfo
 {
     NV_STATUS rmStatus = NV_OK;
     NvBool bMatchSubdev = NV_FALSE;
+    NvU32 callbackInfo = 0;
+
+    if (notifyIndex != OS_EVENT_NOTIFICATION_INDEX_ALL &&
+        (notifyIndex & OS_EVENT_NOTIFICATION_INDEX_KERNEL_INFO32)) {
+        callbackInfo = info32;
+        info32 = 0;
+        notifyIndex &= ~OS_EVENT_NOTIFICATION_INDEX_KERNEL_INFO32;
+    }
 
     if ((notifyIndex != OS_EVENT_NOTIFICATION_INDEX_ALL) &&
         (OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV & notifyIndex))
@@ -1756,7 +1764,7 @@ NV_STATUS osEventNotificationWithInfo
 
                 if (kc && kc->func)
                 {
-                    kc->func(kc->arg, pEventData, pNotifyEvent->hEvent, 0, NV_OK);
+                    kc->func(kc->arg, pEventData, pNotifyEvent->hEvent, callbackInfo, NV_OK);
                 }
                 break;
             }

@@ -1032,6 +1032,14 @@ struct nvkms_timer_t {
     struct list_head timers_list;
 };
 
+struct nvkms_rg_work {
+    struct nvkms_timer_t timer;
+    nvkms_rg_work_proc_t *proc;
+    NvU32 generation;
+    NvU32 raster;
+    NvU64 gpuTimeNs;
+};
+
 /*
  * Global list with pending timers, any change requires acquiring lock
  */
@@ -1084,7 +1092,14 @@ static void nvkms_kthread_q_callback(void *arg)
     }
 
     if (!timer->cancel) {
-        timer->proc(dataPtr, timer->dataU32);
+        if (timer->proc != NULL) {
+            timer->proc(dataPtr, timer->dataU32);
+        } else {
+            struct nvkms_rg_work *work = container_of(timer, struct nvkms_rg_work, timer);
+
+            work->proc(dataPtr, timer->dataU32, work->generation,
+                       work->raster, work->gpuTimeNs);
+        }
         timer->complete = NV_TRUE;
     }
 
@@ -1200,6 +1215,23 @@ nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
     }
 
     return timer != NULL;
+}
+
+void nvkms_queue_rg_work(nvkms_rg_work_proc_t *proc, struct nvkms_ref_ptr *ref,
+                         NvU32 head, NvU32 generation, NvU32 raster,
+                         NvU64 gpuTimeNs)
+{
+    struct nvkms_rg_work *work = kmalloc(sizeof(*work), GFP_ATOMIC);
+
+    if (work == NULL) {
+        return;
+    }
+    work->proc = proc;
+    work->generation = generation;
+    work->raster = raster;
+    work->gpuTimeNs = gpuTimeNs;
+    nvkms_inc_ref(ref);
+    nvkms_init_timer(&work->timer, NULL, ref, head, NV_TRUE, 0);
 }
 
 void nvkms_free_timer(nvkms_timer_handle_t *handle)

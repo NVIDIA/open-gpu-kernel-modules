@@ -503,9 +503,7 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                     const struct drm_display_mode *mode = &new_crtc_state->mode;
 
                     flip->vblank_ref = drm_crtc_vblank_get(crtc) == 0;
-                    /* The projected RG timestamp does not track VRR blank extension. */
                     if (flip->vblank_ref && nv_new_crtc_state->primary_requested &&
-                        !nv_new_crtc_state->req_config.modeSetConfig.vrrEnabled &&
                         primary && old_primary && old_primary->crtc == crtc &&
                         primary->crtc == crtc && primary->fb && old_primary->fb &&
                         !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
@@ -522,14 +520,17 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                         if (mode->vscan > 1) {
                             pixels *= mode->vscan;
                         }
-                        flip->half_frame_ns = div_u64(pixels * NSEC_PER_MSEC,
-                                                       2U * mode->clock);
+                        if (!nv_new_crtc_state->req_config.modeSetConfig.vrrEnabled) {
+                            flip->half_frame_ns = div_u64(pixels * NSEC_PER_MSEC,
+                                                           2U * mode->clock);
+                        }
                         flip->submitted_at = ktime_get();
                     }
                 }
 
                 nv_drm_crtc_enqueue_flip(nv_crtc,
-                                         nv_new_crtc_state->nv_flip);
+                                         nv_new_crtc_state->nv_flip,
+                                         nv_drm_vblank_module_param);
 
                 nv_new_crtc_state->nv_flip = NULL;
             }
@@ -767,9 +768,6 @@ static void nv_drm_crtc_send_vblank_event(struct drm_crtc *crtc,
             /* Callers already hold event_lock */
             drm_send_event_locked(dev, &e->base);
 
-#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
-            nv_crtc->last_vblank_time = msec * NSEC_PER_MSEC;
-#endif
             spin_unlock_irqrestore(&dev->vblank_time_lock, flags);
             return;
         }
@@ -779,14 +777,36 @@ static void nv_drm_crtc_send_vblank_event(struct drm_crtc *crtc,
     drm_crtc_send_vblank_event(crtc, e);
 }
 
+static void nv_drm_send_scanout_event(struct drm_crtc *crtc,
+                                      struct drm_pending_vblank_event *e,
+                                      const struct nv_drm_scanout_sample *sample)
+{
+    struct timespec64 stamp = ktime_to_timespec64(sample->time);
+
+    e->pipe = drm_crtc_index(crtc);
+    e->event.vbl.sequence = sample->seq;
+    e->event.vbl.tv_sec = stamp.tv_sec;
+    e->event.vbl.tv_usec = stamp.tv_nsec / NSEC_PER_USEC;
+#if NV_IS_EXPORT_SYMBOL_PRESENT_drm_send_event_timestamp_locked
+    drm_send_event_timestamp_locked(crtc->dev, &e->base, sample->time);
+#else
+    drm_send_event_locked(crtc->dev, &e->base);
+#endif
+}
+
 static void nv_drm_send_completed_flip(struct nv_drm_crtc *nv_crtc,
-                                       struct nv_drm_flip *flip)
+                                       struct nv_drm_flip *flip,
+                                       const struct nv_drm_scanout_sample *sample)
 {
     struct nv_drm_flip *deferred, *next;
     struct drm_crtc *crtc = &nv_crtc->base;
 
     if (flip->event != NULL) {
-        nv_drm_crtc_send_vblank_event(crtc, flip->event);
+        if (sample) {
+            nv_drm_send_scanout_event(crtc, flip->event, sample);
+        } else {
+            nv_drm_crtc_send_vblank_event(crtc, flip->event);
+        }
         if (flip->vblank_ref) {
             drm_crtc_vblank_put(crtc);
         }
@@ -812,12 +832,54 @@ static void nv_drm_flush_held_flip(struct nv_drm_crtc *nv_crtc)
     if (flip != NULL) {
         nv_crtc->held_flip = NULL;
         cancel_delayed_work(&nv_crtc->flip_vblank_timeout);
-        nv_drm_send_completed_flip(nv_crtc, flip);
+        nv_drm_send_completed_flip(nv_crtc, flip, NULL);
     }
 }
 
+static const struct nv_drm_scanout_sample *nv_drm_match_latch(
+    const struct nv_drm_crtc *nv_crtc, const struct nv_drm_flip *flip, bool *wait)
+{
+    const struct nv_drm_scanout_sample *prev = NULL, *next = NULL;
+    const u64 latch_time = flip->latch_gpu_time;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(nv_crtc->scanout); i++) {
+        const struct nv_drm_scanout_sample *s = &nv_crtc->scanout[i];
+
+        if (s->gpu_time == latch_time) {
+            return s->time >= flip->submitted_at ? s : NULL;
+        }
+        if (s->gpu_time < latch_time) {
+            if (s->gpu_time != 0 && (!prev || s->gpu_time > prev->gpu_time)) {
+                prev = s;
+            }
+        } else if (!next || s->gpu_time < next->gpu_time) {
+            next = s;
+        }
+    }
+
+    /* An evicted or lost sample could itself have been the matching raster. */
+    if (!prev || !prev->raster_count) {
+        return NULL;
+    }
+    /* Reject notifier samples that clearly predate the submitted flip. */
+    if (prev->time + (s64)(latch_time - prev->gpu_time) < flip->submitted_at) {
+        return NULL;
+    }
+    if (!next) {
+        *wait = true;
+        return NULL;
+    }
+    if (!next->raster_count || (u16)(next->raster_count - prev->raster_count) != 1 ||
+        next->seq - prev->seq != 1) {
+        return NULL;
+    }
+    return next;
+}
+
 static bool nv_drm_should_hold_flip(struct nv_drm_crtc *nv_crtc,
-                                    const struct nv_drm_flip *flip)
+                                    const struct nv_drm_flip *flip,
+                                    const struct nv_drm_scanout_sample **match)
 {
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
     struct drm_crtc *crtc = &nv_crtc->base;
@@ -825,6 +887,7 @@ static bool nv_drm_should_hold_flip(struct nv_drm_crtc *nv_crtc,
     unsigned long flags;
     ktime_t stamp;
     bool have_timestamp;
+    bool wait = false;
 
     if (!flip->submitted_at || nv_crtc->flip_vblank_stopped ||
         !READ_ONCE(nv_crtc->vblankIntrCallback)) {
@@ -839,8 +902,15 @@ static bool nv_drm_should_hold_flip(struct nv_drm_crtc *nv_crtc,
     }
 
     nv_crtc->held_vblank_seq = drm_crtc_vblank_count_and_time(crtc, &stamp);
+    if (flip->latch_gpu_time != 0) {
+        *match = nv_drm_match_latch(nv_crtc, flip, &wait);
+        if (*match || wait) {
+            return wait;
+        }
+    }
+
     /* An earlier refresh can be newer than submit if a flip missed its slot. */
-    return stamp != 0 &&
+    return flip->half_frame_ns != 0 && stamp != 0 &&
            (stamp < flip->submitted_at || ktime_get() - stamp >= flip->half_frame_ns);
 #else
     return false;
@@ -859,47 +929,84 @@ static bool nv_drm_has_deferred_flip_event(const struct nv_drm_flip *flip)
     return false;
 }
 
-static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc, bool timeout)
+static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc, bool timeout,
+                                       u64 latch_gpu_time)
 {
     struct drm_device *dev = nv_crtc->base.dev;
     struct nv_drm_flip *flip;
 
     spin_lock(&dev->event_lock);
-    flip = nv_drm_crtc_dequeue_flip(nv_crtc);
+    flip = nv_drm_crtc_dequeue_flip(nv_crtc, latch_gpu_time);
     if (flip != NULL) {
+        const struct nv_drm_scanout_sample *match = NULL;
         bool signal_deferred = nv_drm_vblank_module_param &&
                                nv_drm_has_deferred_flip_event(flip);
 
         if (flip->event != NULL || signal_deferred) {
             nv_drm_flush_held_flip(nv_crtc);
         }
-        if (!timeout && !signal_deferred && nv_drm_should_hold_flip(nv_crtc, flip)) {
+        if (!timeout && nv_drm_should_hold_flip(nv_crtc, flip, &match) && !signal_deferred) {
             const unsigned long delay = msecs_to_jiffies(50);
 
             nv_crtc->held_flip = flip;
             nv_crtc->held_vblank_deadline = jiffies + delay;
             mod_delayed_work(system_wq, &nv_crtc->flip_vblank_timeout, delay);
         } else {
-            nv_drm_send_completed_flip(nv_crtc, flip);
+            nv_drm_send_completed_flip(nv_crtc, flip, match);
         }
     }
     spin_unlock(&dev->event_lock);
     wake_up_all(&to_nv_device(dev)->flip_event_wq);
 }
 
-void nv_drm_complete_held_flip(struct nv_drm_crtc *nv_crtc, bool flush)
+void nv_drm_complete_held_flip(struct nv_drm_crtc *nv_crtc)
+{
+    struct drm_device *dev = nv_crtc->base.dev;
+
+    spin_lock(&dev->event_lock);
+    nv_drm_flush_held_flip(nv_crtc);
+    memset(nv_crtc->scanout, 0, sizeof(nv_crtc->scanout));
+    nv_crtc->next_scanout = 0;
+    spin_unlock(&dev->event_lock);
+}
+
+void nv_drm_record_scanout(struct nv_drm_crtc *nv_crtc, u64 gpu_time,
+                           ktime_t time, u32 raster_count)
 {
     struct drm_crtc *crtc = &nv_crtc->base;
-    ktime_t stamp;
+    struct drm_device *dev = crtc->dev;
+    struct nv_drm_scanout_sample sample = {
+        .gpu_time = gpu_time,
+        .raster_count = raster_count,
+    };
+    struct nv_drm_flip *flip;
+    const struct nv_drm_scanout_sample *match = NULL;
+    bool wait = false;
 
-    spin_lock(&crtc->dev->event_lock);
-    if (nv_crtc->held_flip != NULL &&
-        (flush ||
-         (drm_crtc_vblank_count_and_time(crtc, &stamp) != nv_crtc->held_vblank_seq &&
-          stamp >= nv_crtc->held_flip->submitted_at))) {
-        nv_drm_flush_held_flip(nv_crtc);
+    spin_lock(&dev->event_lock);
+    sample.seq = drm_crtc_vblank_count_and_time(crtc, &sample.time);
+    if (sample.time != time || nv_crtc->flip_vblank_stopped) {
+        goto out;
     }
-    spin_unlock(&crtc->dev->event_lock);
+
+    nv_crtc->scanout[nv_crtc->next_scanout] = sample;
+    nv_crtc->next_scanout = (nv_crtc->next_scanout + 1) % ARRAY_SIZE(nv_crtc->scanout);
+    flip = nv_crtc->held_flip;
+    if (!flip) {
+        goto out;
+    }
+
+    if (flip->latch_gpu_time != 0) {
+        match = nv_drm_match_latch(nv_crtc, flip, &wait);
+    }
+    if (!wait && (match || (sample.seq != nv_crtc->held_vblank_seq &&
+                            sample.time >= flip->submitted_at))) {
+        nv_crtc->held_flip = NULL;
+        cancel_delayed_work(&nv_crtc->flip_vblank_timeout);
+        nv_drm_send_completed_flip(nv_crtc, flip, match);
+    }
+out:
+    spin_unlock(&dev->event_lock);
 }
 
 void nv_drm_flip_vblank_timeout(struct work_struct *work)
@@ -924,6 +1031,8 @@ void nv_drm_set_flip_vblank_stopped(struct nv_drm_crtc *nv_crtc, bool stopped)
     nv_crtc->flip_vblank_stopped = stopped;
     if (stopped) {
         nv_drm_flush_held_flip(nv_crtc);
+        memset(nv_crtc->scanout, 0, sizeof(nv_crtc->scanout));
+        nv_crtc->next_scanout = 0;
     }
     spin_unlock(&dev->event_lock);
 }
@@ -938,9 +1047,12 @@ static void nv_drm_drain_flip_vblank(struct nv_drm_crtc *nv_crtc)
     spin_lock(&nv_crtc->flip_list_lock);
     list_for_each_entry(flip, &nv_crtc->flip_list, list_entry) {
         flip->submitted_at = 0;
+        flip->latch_gpu_time = 0;
     }
     spin_unlock(&nv_crtc->flip_list_lock);
     nv_drm_flush_held_flip(nv_crtc);
+    memset(nv_crtc->scanout, 0, sizeof(nv_crtc->scanout));
+    nv_crtc->next_scanout = 0;
     spin_unlock(&dev->event_lock);
 }
 
@@ -1125,7 +1237,7 @@ int nv_drm_atomic_commit(struct drm_device *dev,
                     nv_dev,
                     "Flip event timeout on head %u", nv_crtc->head);
                 while (!list_empty(&nv_crtc->flip_list)) {
-                    __nv_drm_handle_flip_event(nv_crtc, true);
+                    __nv_drm_handle_flip_event(nv_crtc, true, 0);
                 }
             }
         }
@@ -1141,15 +1253,20 @@ done:
 }
 
 void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
-                                 NvU32 head, NvU32 plane)
+                                 const struct NvKmsKapiEventFlipOccurred *event)
 {
-    struct nv_drm_crtc *nv_crtc = nv_drm_crtc_lookup(nv_dev, head);
+    struct nv_drm_crtc *nv_crtc = nv_drm_crtc_lookup(nv_dev, event->head);
+    u64 latch_gpu_time = 0;
 
     if (NV_DRM_WARN(nv_crtc == NULL)) {
         return;
     }
 
-    __nv_drm_handle_flip_event(nv_crtc, false);
+    if (event->latchGpuTimeNs != 0 &&
+        event->layer == to_nv_plane(nv_crtc->base.primary)->layer_idx) {
+        latch_gpu_time = event->latchGpuTimeNs;
+    }
+    __nv_drm_handle_flip_event(nv_crtc, false, latch_gpu_time);
 }
 
 #endif

@@ -47,8 +47,10 @@ int nv_drm_atomic_commit(struct drm_device *dev,
 
 
 void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
-                                 NvU32 head, NvU32 plane);
-void nv_drm_complete_held_flip(struct nv_drm_crtc *nv_crtc, bool flush);
+                                 const struct NvKmsKapiEventFlipOccurred *event);
+void nv_drm_complete_held_flip(struct nv_drm_crtc *nv_crtc);
+void nv_drm_record_scanout(struct nv_drm_crtc *nv_crtc, u64 gpu_time,
+                           ktime_t time, u32 raster_count);
 void nv_drm_flip_vblank_timeout(struct work_struct *work);
 void nv_drm_set_flip_vblank_stopped(struct nv_drm_crtc *nv_crtc, bool stopped);
 
