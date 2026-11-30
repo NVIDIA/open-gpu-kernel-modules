@@ -328,7 +328,15 @@ void nvKmsKapiCancelDisplaySemaphore(struct NvKmsKapiDevice *device,
                         &semParsed);
 
     if (semParsed.payload != NVKMS_KAPI_SEMAPHORE_VALUE_DONE) {
-        nvAssert(semParsed.payload == NVKMS_KAPI_SEMAPHORE_VALUE_NOT_READY);
+        /*
+         * A client may cancel a semaphore after its fence callback has
+         * already moved it to the ready state, when the hardware
+         * operations that would have consumed it were never submitted.
+         * Both not-ready and ready mean no hardware operation is pending
+         * on this semaphore, so resetting either to done is safe.
+         */
+        nvAssert((semParsed.payload == NVKMS_KAPI_SEMAPHORE_VALUE_NOT_READY) ||
+                 (semParsed.payload == NVKMS_KAPI_SEMAPHORE_VALUE_READY));
         ResetSemaphore(device, index, NVKMS_KAPI_SEMAPHORE_VALUE_DONE);
     }
 }

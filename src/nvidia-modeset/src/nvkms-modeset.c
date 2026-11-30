@@ -4443,6 +4443,41 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
     }
 
     /*
+     * DisableVBlankRgSemaphoreInterruptsForModeset() disabled the RG
+     * semaphore vblank interrupt for every apiHead on the device, but the
+     * pre-update pass above re-enables it only for apiHeads that were
+     * reprogrammed. apiHeads that are not part of this modeset (for
+     * example, an active head while another head is being disabled) would
+     * otherwise lose their vblank interrupts until they are next
+     * reprogrammed. Re-arm them here. apiHeads already handled by the
+     * modeset pass are no-ops because their RG semaphore configuration is
+     * in place, and heads that were shut down above have no primary head.
+     */
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        NVEvoUpdateState updateState = { };
+
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            NvU32 head;
+
+            if (nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead])) {
+                continue;
+            }
+
+            head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+            if (head == NV_INVALID_HEAD) {
+                continue;
+            }
+
+            EnableVBlankRgSemaphoreInterruptOneApiHead(pDispEvo, apiHead, head,
+                                                       &updateState);
+        }
+
+        if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
+            nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
+        }
+    }
+
+    /*
      * Cache whether HS in NVKMS is allowed, so we can make consistent
      * decisions for future partial updates from non-modeset owners.
      */
