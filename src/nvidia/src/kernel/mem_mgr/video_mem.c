@@ -38,6 +38,7 @@
 #include "gpu/bus/third_party_p2p.h"
 #include "gpu/bus/kern_bus.h"
 #include "platform/sli/sli.h"
+#include "mem_mgr/memacct.h" /* bb-patch */
 
 #include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
 
@@ -503,6 +504,14 @@ vidmemCopyConstruct
             break;
     }
 
+    /* bb-patch: copy and reference any memory accounting charges (615 video_mem.c:516-522) */
+    if (status == NV_OK)
+    {
+        Memory *pMemory = staticCast(pVideoMemory, Memory);
+        pMemory->pCharge = pMemorySrc->pCharge;
+        memacctIncrementChargeRefCount(pMemory->pCharge);
+    }
+
     return status;
 }
 
@@ -606,6 +615,13 @@ vidmemConstruct_IMPL
                        NV_ERR_INVALID_ARGUMENT);
 
     stdmemDumpInputAllocParams(pAllocData, pCallContext);
+
+    /* bb-patch: memacct charge before allocating (615 video_mem.c:626-630) */
+    if (!IS_MIG_ENABLED(pGpu))
+    {
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            memacctTryCharge(pRmClient, pGpu->gpuId, pAllocData->size, &pMemory->pCharge));
+    }
 
     if (pCallContext->secInfo.privLevel >= RS_PRIV_LEVEL_KERNEL)
     {
@@ -1064,6 +1080,10 @@ vidmemConstruct_IMPL
     stdmemDumpOutputAllocParams(pAllocData);
 
 done:
+    /* bb-patch: release the charge on failure (615 video_mem.c:1114-1115) */
+    if (pMemory->pCharge != NULL && rmStatus != NV_OK)
+        memacctReleaseCharge(pMemory->pCharge);
+
     if (bSubheap && pTempMemDesc != NULL && rmStatus != NV_OK)
         heapRemoveRef(pHeap);
 
@@ -1103,6 +1123,7 @@ vidmemDestruct_IMPL
     // Free any association of the memory with existing third-party p2p object
     CliUnregisterMemoryFromThirdPartyP2P(pMemory);
 
+    memacctReleaseCharge(pMemory->pCharge); /* bb-patch: 615 video_mem.c:1157 */
     memDestructCommon(pMemory);
 
     //

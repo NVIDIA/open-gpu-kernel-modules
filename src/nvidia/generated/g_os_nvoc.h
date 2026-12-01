@@ -339,6 +339,23 @@ typedef NvU64      OSGetPageSize(void);
 typedef NvU64      OSGetSupportedSysmemPageSizeMask(void);
 typedef NvU8       OSGetPageShift(void);
 
+/* bb-patch: memacct OS layer, subset of 615 g_os_nvoc.h (only what memacct.c uses) */
+typedef enum
+{
+    CGROUP_IMPL_NONE,
+    CGROUP_IMPL_FALLBACK,
+    CGROUP_IMPL_OS
+} NvCgroupImpl;
+NvCgroupImpl osCgroupImplementation(void);
+typedef NvP64 ClientGroupID;
+ClientGroupID osClientGroupID(NvU64 process, void *pidInfo); // from osGetCurrentProcess or equivalent
+void *osCgroupRegisterRegion(OBJGPU *pGpu, NvU64 size, NvU64 precharge, void **prechargePool);
+void osCgroupUnregisterRegion(void *region, void *prechargePool, NvU64 precharge);
+NV_STATUS osMemacctTryCharge(void *pRegion, NvLength size, void **ppPool, void **limitPool);
+void osMemacctReleaseCharge(void *pool, NvLength size);
+void *osCgroupParent(void *cgroup);
+NvBool osCgroupCanEvict(void *limitPool, void *testPool);
+
 typedef NV_STATUS  NV_FORCERESULTCHECK OSAcquireRmSema(void *);
 typedef NvBool     NV_FORCERESULTCHECK OSIsRmSemaOwner(void *);
 typedef NV_STATUS  NV_FORCERESULTCHECK OSCondAcquireRmSema(void *);

@@ -212,6 +212,7 @@ struct Memory {
     HWRESOURCE_INFO *pHwResource;
     NvBool bRpcAlloc;
     NvBool bRegisteredWithGsp;
+    struct MemoryCharge *pCharge;    /* bb-patch: memacct charge (615 g_mem_nvoc.h:191) */
     VGPU_NS_INTR vgpuNsIntr;
 };
 

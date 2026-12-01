@@ -43,6 +43,14 @@
 #include <linux/lockdep.h>
 #endif // CONFIG_LOCKDEP
 
+/* bb-patch: dmem/misc cgroup headers, guarded by the same conftests 615 uses */
+#if defined(NV_MISC_CGROUP_PRESENT)
+#include <linux/cgroup.h>
+#endif // NV_MISC_CGROUP_PRESENT
+#if defined(NV_DMEM_CGROUP_PRESENT)
+#include <linux/cgroup_dmem.h>
+#endif // NV_DMEM_CGROUP_PRESENT
+
 extern char *NVreg_TemporaryFilePath;
 
 #define MAX_ERROR_STRING 528
@@ -2738,3 +2746,134 @@ NV_STATUS NV_API_CALL os_device_vm_present(void)
     return NV_ERR_NOT_SUPPORTED;
 #endif
 }
+
+/* bb-patch: memacct cgroup plumbing ported from 615 os-interface.c (subset) */
+NvU32 NV_API_CALL os_cgroup_implementation(void)
+{
+#if defined(NV_DMEM_CGROUP_PRESENT)
+    if (cgroup_subsys_enabled(dmem_cgrp_subsys))
+        return OS_CGROUP_IMPL_DMEM;
+#endif
+#if defined(NV_MISC_CGROUP_PRESENT)
+    if (cgroup_subsys_enabled(misc_cgrp_subsys))
+        return OS_CGROUP_IMPL_MISC;
+#endif
+    return OS_CGROUP_IMPL_NONE;
+}
+
+void* NV_API_CALL os_cgroup_for_pid(int pid, void *pidInfo, int impl)
+{
+    struct task_struct *task;
+    struct pid *p;
+    int subsys_id;
+
+    if (pidInfo)
+        p = pidInfo;
+    else
+        p = find_vpid(pid);
+
+    if (!p)
+        return NULL;
+
+    task = pid_task(p, PIDTYPE_PID);
+    if (!task)
+        return NULL;
+
+    switch (impl)
+    {
+#if defined(NV_DMEM_CGROUP_PRESENT)
+        case OS_CGROUP_IMPL_DMEM:
+            subsys_id = dmem_cgrp_id;
+            break;
+#endif
+#if defined(NV_MISC_CGROUP_PRESENT)
+        case OS_CGROUP_IMPL_MISC:
+            subsys_id = misc_cgrp_id;
+            break;
+#endif
+        default:
+            return NULL;
+    }
+    return task_cgroup(task, subsys_id);
+}
+
+#if defined(NV_DMEM_CGROUP_PRESENT) || defined(NV_MISC_CGROUP_PRESENT)
+void* NV_API_CALL os_cgroup_parent(void *cgroup)
+{
+    if (cgroup == NULL)
+        return NULL;
+
+    return cgroup_parent(cgroup);
+}
+#else
+void* NV_API_CALL os_cgroup_parent(void *cgroup) { return NULL; }
+#endif
+
+#if defined(NV_DMEM_CGROUP_PRESENT)
+void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool)
+{
+    /*
+     * bb-patch: the 6.17 header declares
+     *   dmem_cgroup_register_region(u64 size, const char *name_fmt, ...) __printf(2,3);
+     * 615 passes `name` as the format string; here it goes through "%s" so a '%'
+     * in the name cannot be interpreted as a conversion.
+     */
+    void *region = dmem_cgroup_register_region(size, "%s", name);
+    if (IS_ERR_OR_NULL(region))
+    {
+        return NULL;
+    }
+
+    if (precharge > 0)
+    {
+        int err = dmem_cgroup_try_charge(region, precharge, (struct dmem_cgroup_pool_state **)prechargePool, NULL);
+        if (err)
+        {
+            dmem_cgroup_unregister_region(region);
+            region = NULL;
+        }
+    }
+
+    return region;
+}
+
+void NV_API_CALL os_dmem_cgroup_unregister_region(void *region, void *prechargePool, NvU64 precharge)
+{
+    if (precharge > 0)
+        dmem_cgroup_uncharge(prechargePool, precharge);
+    dmem_cgroup_unregister_region(region);
+}
+
+NV_STATUS NV_API_CALL os_dmem_cgroup_try_charge(void *region, NvU64 size, void **ret_pool, void **ret_limit_pool)
+{
+    int err = dmem_cgroup_try_charge(region, size, (struct dmem_cgroup_pool_state **)ret_pool,
+        (struct dmem_cgroup_pool_state **)ret_limit_pool);
+
+    if (err == -EAGAIN)
+        return NV_ERR_RESOURCE_ACCOUNTING_HARD_LIMIT_EXCEEDED;
+    else if (err < 0)
+        return NV_ERR_OPERATING_SYSTEM;
+
+    return NV_OK;
+}
+
+void NV_API_CALL os_dmem_cgroup_uncharge(void *pool, NvU64 size)
+{
+    dmem_cgroup_uncharge(pool, size);
+}
+
+NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low)
+{
+    bool kernel_ret_hit_low;
+    NvBool kernel_result = dmem_cgroup_state_evict_valuable(limit_pool, test_pool, ignore_low, &kernel_ret_hit_low);
+    if (ret_hit_low)
+        *ret_hit_low = kernel_ret_hit_low;
+    return kernel_result;
+}
+#else // !defined(NV_DMEM_CGROUP_PRESENT)
+void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool) { return NULL; }
+void NV_API_CALL os_dmem_cgroup_unregister_region(void *region, void *prechargePool, NvU64 precharge) {}
+NV_STATUS NV_API_CALL os_dmem_cgroup_try_charge(void *region, NvU64 size, void **ret_pool, void **ret_limit_pool) { return NV_OK; }
+void NV_API_CALL os_dmem_cgroup_uncharge(void *pool, NvU64 size) {}
+NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low) { return NV_FALSE; }
+#endif
