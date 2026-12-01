@@ -2979,4 +2979,15 @@
 #define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE_MIN     10
 #define NV_REG_STR_RM_GSP_TRACE_CRASH_LOGGING_BUFFER_SIZE_MAX     10000
 
+//
+// Type DWORD
+// Regkey to force fallback memory accounting implementation
+// bb-patch: ported from 615 (read by osCgroupImplementation in os.c)
+//
+#define NV_REG_STR_MEMACCT_MODE             "RmMemacctMode"
+#define NV_REG_STR_MEMACCT_MODE_NONE        (0x00000000)
+#define NV_REG_STR_MEMACCT_MODE_FALLBACK    (0x00000001)
+#define NV_REG_STR_MEMACCT_MODE_OS          (0x00000002)
+#define NV_REG_STR_MEMACCT_MODE_NO_OVERRIDE (0x00000003)
+
 #endif // NVRM_REGISTRY_H

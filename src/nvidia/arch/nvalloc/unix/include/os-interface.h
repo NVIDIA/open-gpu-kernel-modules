@@ -277,4 +277,33 @@ int  NV_API_CALL  nv_printf(NvU32 debuglevel, const char *printf_format, ...);
 #define NV_OS_TEGRA_PLATFORM_FPGA       1
 #define NV_OS_TEGRA_PLATFORM_SILICON    2
 
+/*
+ * Plumbing through cgroup dmem api
+ * bb-patch: subset of 615 (pool_state_put / get_from_fd / put / get omitted: only
+ * the misc-cgroup limit ioctls use them, and those are not ported)
+ */
+#define OS_CGROUP_IMPL_NONE 0
+#define OS_CGROUP_IMPL_MISC 1
+#define OS_CGROUP_IMPL_DMEM 2
+
+void* NV_API_CALL os_cgroup_for_pid(int pid, void *pidInfo, int impl);
+
+#if defined(NV_LINUX)
+NvU32 NV_API_CALL os_cgroup_implementation(void);
+void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool);
+void NV_API_CALL os_dmem_cgroup_unregister_region(void *region, void *prechargePool, NvU64 precharge);
+NV_STATUS NV_API_CALL os_dmem_cgroup_try_charge(void *region, NvU64 size, void **ret_pool, void **ret_limit_pool);
+void NV_API_CALL os_dmem_cgroup_uncharge(void *pool, NvU64 size);
+NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low);
+void* NV_API_CALL os_cgroup_parent(void *cgroup);
+#else // !defined(NV_LINUX)
+#define os_cgroup_implementation()               OS_CGROUP_IMPL_NONE
+#define os_dmem_cgroup_register_region(...)      NULL
+#define os_dmem_cgroup_unregister_region(...)
+#define os_dmem_cgroup_try_charge(...)           NV_OK
+#define os_dmem_cgroup_uncharge(...)
+#define os_dmem_cgroup_state_evict_valuable(...) NV_FALSE
+#define os_cgroup_parent(...)                    NULL
+#endif // defined(NV_LINUX)
+
 #endif /* OS_INTERFACE_H */

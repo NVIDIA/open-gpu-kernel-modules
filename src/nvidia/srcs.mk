@@ -815,6 +815,7 @@ SRCS += src/kernel/mem_mgr/mem_fabric_import_ref.c
 SRCS += src/kernel/mem_mgr/mem_fabric_import_v2.c
 SRCS += src/kernel/mem_mgr/mem_list.c
 SRCS += src/kernel/mem_mgr/mem_multicast_fabric.c
+SRCS += src/kernel/mem_mgr/memacct.c
 SRCS += src/kernel/mem_mgr/no_device_mem.c
 SRCS += src/kernel/mem_mgr/os_desc_mem.c
 SRCS += src/kernel/mem_mgr/phys_mem.c

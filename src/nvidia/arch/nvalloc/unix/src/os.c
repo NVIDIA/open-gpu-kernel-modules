@@ -63,6 +63,7 @@
 #include "rmapi/client_resource.h"
 #include "os/dce_rm_client_ipc.h"
 #include "mem_mgr/mem.h"
+#include "nvrm_registry.h" /* bb-patch: NV_REG_STR_MEMACCT_MODE */
 #include "gpu/mem_mgr/virt_mem_allocator_common.h"
 
 #include "vgpu/vgpu_util.h"
@@ -2000,6 +2001,136 @@ NvU32 osGetCpuCount(void)
 NvU32 osGetCurrentProcessorNumber(void)
 {
     return os_get_cpu_number();
+}
+
+/* bb-patch: memacct OS layer ported from 615 os.c (subset used by memacct.c) */
+ClientGroupID osClientGroupID(NvU64 process, void *pidInfo)
+{
+    int impl;
+    switch (osCgroupImplementation())
+    {
+    case CGROUP_IMPL_OS:
+        impl = OS_CGROUP_IMPL_DMEM;
+        break;
+    case CGROUP_IMPL_FALLBACK:
+        impl = OS_CGROUP_IMPL_MISC;
+        break;
+    default:
+        impl = OS_CGROUP_IMPL_NONE;
+        break;
+    }
+    return os_cgroup_for_pid(process, pidInfo, impl);
+}
+
+static const char *osCgroupImplString(NvCgroupImpl impl)
+{
+    switch (impl)
+    {
+    case CGROUP_IMPL_OS:       return "CGROUP_IMPL_OS";
+    case CGROUP_IMPL_FALLBACK: return "CGROUP_IMPL_FALLBACK";
+    case CGROUP_IMPL_NONE:     return "CGROUP_IMPL_NONE";
+    default:                   return "UNKNOWN";
+    }
+}
+
+NvCgroupImpl osCgroupImplementation(void)
+{
+    static NvBool done = NV_FALSE;
+    static NvCgroupImpl impl = CGROUP_IMPL_NONE;
+
+    if (!done)
+    {
+        NvCgroupImpl os_impl;
+        NvU32 data = 0;
+        NvCgroupImpl reg_impl;
+        NV_STATUS status;
+
+        switch (os_cgroup_implementation())
+        {
+        case OS_CGROUP_IMPL_DMEM:
+            os_impl = CGROUP_IMPL_OS;
+            break;
+        case OS_CGROUP_IMPL_MISC:
+            os_impl = CGROUP_IMPL_FALLBACK;
+            break;
+        case OS_CGROUP_IMPL_NONE:
+        default:
+            os_impl = CGROUP_IMPL_NONE;
+            break;
+        }
+
+        reg_impl = os_impl;
+        status = osReadRegistryDword(NULL, NV_REG_STR_MEMACCT_MODE, &data);
+        if (status == NV_OK)
+        {
+            switch (data)
+            {
+            case NV_REG_STR_MEMACCT_MODE_NONE:
+                reg_impl = CGROUP_IMPL_NONE;
+                break;
+            case NV_REG_STR_MEMACCT_MODE_FALLBACK:
+                reg_impl = CGROUP_IMPL_FALLBACK;
+                break;
+            case NV_REG_STR_MEMACCT_MODE_OS:
+                reg_impl = CGROUP_IMPL_OS;
+                break;
+            case NV_REG_STR_MEMACCT_MODE_NO_OVERRIDE:
+            default:
+                reg_impl = os_impl;
+                break;
+            }
+        }
+
+        impl = os_impl;
+        if (reg_impl < os_impl)
+        {
+            NV_PRINTF(LEVEL_INFO, "memacct implementation overriden to %s.\n", osCgroupImplString(reg_impl));
+            impl = reg_impl;
+        }
+        else if (reg_impl > os_impl)
+        {
+            NV_PRINTF(LEVEL_ERROR, "memacct override to %s not supported, using default (%s).\n",
+                osCgroupImplString(reg_impl), osCgroupImplString(os_impl));
+        }
+
+        done = NV_TRUE;
+    }
+    return impl;
+}
+
+void *osCgroupRegisterRegion(OBJGPU *pGpu, NvU64 size, NvU64 precharge, void **prechargePool)
+{
+    char name[64];
+    nvDbgSnprintf(name, sizeof name, "nvidia/%08X:%02X:%02X.0/vidmem",
+        gpuGetDomain(pGpu),
+        gpuGetBus(pGpu),
+        gpuGetDevice(pGpu));
+    return os_dmem_cgroup_register_region(name, size, precharge, prechargePool);
+}
+
+void osCgroupUnregisterRegion(void *region, void *prechargePool, NvU64 precharge)
+{
+    os_dmem_cgroup_unregister_region(region, prechargePool, precharge);
+}
+
+NV_STATUS osMemacctTryCharge(void *pRegion, NvLength size, void **ppPool, void **limitPool)
+{
+    return os_dmem_cgroup_try_charge(pRegion, size, ppPool, limitPool);
+}
+
+void osMemacctReleaseCharge(void *pool, NvLength size)
+{
+    os_dmem_cgroup_uncharge(pool, size);
+}
+
+void *osCgroupParent(void *cgroup)
+{
+    return os_cgroup_parent(cgroup);
+}
+
+NvBool osCgroupCanEvict(void *limitPool, void *testPool)
+{
+    return os_dmem_cgroup_state_evict_valuable(limitPool, testPool, NV_TRUE, NULL);
 }
 
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)

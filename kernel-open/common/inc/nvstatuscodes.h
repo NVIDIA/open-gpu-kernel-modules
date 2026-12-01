@@ -166,6 +166,8 @@ NV_STATUS_CODE(NV_ERR_BUFFER_FULL,                     0x00000088, "Buffer is fu
 NV_STATUS_CODE(NV_ERR_BUFFER_EMPTY,                    0x00000089, "Buffer is empty")
 NV_STATUS_CODE(NV_ERR_MC_FLA_OFFSET_TABLE_FULL,        0x0000008A, "Multicast FLA offset table has no available slots")
 NV_STATUS_CODE(NV_ERR_DMA_XFER_FAILED,                 0x0000008B, "DMA transfer failed")
+/* bb-patch: memacct status codes, same values as 615 */
+NV_STATUS_CODE(NV_ERR_RESOURCE_ACCOUNTING_HARD_LIMIT_EXCEEDED,  0x0000008D, "Resource accounting rejected request (hard limit)")
 
 // Warnings:
 NV_STATUS_CODE(NV_WARN_HOT_SWITCH,                     0x00010001, "WARNING Hot switch")
@@ -177,5 +179,7 @@ NV_STATUS_CODE(NV_WARN_NOTHING_TO_DO,                  0x00010006, "WARNING Noth
 NV_STATUS_CODE(NV_WARN_NULL_OBJECT,                    0x00010007, "WARNING NULL object found")
 NV_STATUS_CODE(NV_WARN_OUT_OF_RANGE,                   0x00010008, "WARNING value out of range")
 NV_STATUS_CODE(NV_WARN_THRESHOLD_CROSSED,              0x00010009, "WARNING Threshold has been crossed")
+/* bb-patch: memacct status code, same value as 615 */
+NV_STATUS_CODE(NV_WARN_RESOURCE_ACCOUNTING_SOFT_LIMIT_EXCEEDED, 0x0001000A, "Resource accounting rejected request (soft limit)")
 
 #endif /* SDK_NVSTATUSCODES_H */

@@ -223,6 +223,8 @@ NV_CONFTEST_TYPE_COMPILE_TESTS += devfreq_has_freq_table
 NV_CONFTEST_TYPE_COMPILE_TESTS += has_enum_pidtype_tgid
 NV_CONFTEST_TYPE_COMPILE_TESTS += pci_resize_resource_has_exclude_bars_arg
 NV_CONFTEST_TYPE_COMPILE_TESTS += is_vma_write_locked_has_mm_lock_seq_arg
+NV_CONFTEST_TYPE_COMPILE_TESTS += dmem_cgrp_id # bb-patch
+NV_CONFTEST_TYPE_COMPILE_TESTS += misc_cgrp_id # bb-patch
 
 NV_CONFTEST_GENERIC_COMPILE_TESTS += dom0_kernel_present
 NV_CONFTEST_GENERIC_COMPILE_TESTS += nvidia_vgpu_kvm_build

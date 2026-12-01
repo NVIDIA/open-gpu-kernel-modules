@@ -43,6 +43,7 @@
 #include "gpu/mem_mgr/phys_mem_allocator/numa.h"
 #include "kernel/gpu/mig_mgr/kernel_mig_manager.h"
 #include "kernel/rmapi/rs_utils.h"
+#include "mem_mgr/memacct.h" /* bb-patch */
 #include "rmapi/rmapi_utils.h"
 #include "mmu/gmmu_fmt.h"
 #include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
@@ -811,6 +812,8 @@ failed:
         return status;
     }
 
+    memacctInitGpuInfo(pGpu); /* bb-patch: 615 mem_mgr.c:826 */
+
     return NV_OK;
 }
 
@@ -974,6 +977,8 @@ memmgrStateDestroy_IMPL
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
     Heap *pHeap = MEMORY_MANAGER_GET_HEAP(pMemoryManager);
     NvU32 i;
+
+    memacctRemoveGpu(pGpu); /* bb-patch: 615 mem_mgr.c:989 */
 
     _memmgrFreeInternalClientObjects(pMemoryManager);
 
@@ -4250,4 +4255,76 @@ memmgrGetInternalClientHandles_IMPL
     }
 
     return NV_OK;
+}
+
+/*
+ * bb-patch: memacct region size for zero-FB chips.
+ * 615 memmgrGetTotalRamSizeBytes_IMPL / memmgrGetHeapFreeBytes_IMPL return 0 when
+ * pGpu->pGpuArch->bGpuArchIsZeroFb, and memacctInitGpuInfo then skips the GPU
+ * ("zero size, ignoring"), so dmem never gets a region. In 580 the same predicate is
+ * PDB_PROP_GPU_ZERO_FB (set by NVOC for GB10B | GB20B | GB20C, g_gpu_nvoc.c), the one
+ * kern_mem_sys_ctrl.c uses for TOTAL_RAM_SIZE. On zero-FB both helpers return the SAME
+ * constant, so precharge = size - free = 0 (no sysmem charged at registration).
+ * Only memacct calls these; nvidia-smi / NV2080_CTRL_FB_INFO keep reporting 0.
+ * ponytail: fixed size, not measured from the platform; trigger: a different
+ * unified-memory size or a need to track the real free sysmem.
+ * Build with -DBB_NO_ZEROFB_PATCH to get 615's behaviour (return 0) for the negative control.
+ */
+#define BB_ZEROFB_REGION_BYTES (51302ULL << 20) /* 50.1 GiB rounded down to MiB = 51302 MiB */
+
+NvU64 bbMemmgrGetTotalRamSizeBytes
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    KernelMemorySystem *pKernelMemorySystem
+)
+{
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    {
+#if defined(BB_NO_ZEROFB_PATCH)
+        NV_PRINTF(LEVEL_INFO, "[zero-FB, No local RAM] TOTAL_RAM_SIZE = 0\n");
+        return 0;
+#else
+        NV_PRINTF(LEVEL_INFO, "[zero-FB] bb-patch memacct region size %llu\n",
+                  BB_ZEROFB_REGION_BYTES);
+        return BB_ZEROFB_REGION_BYTES;
+#endif
+    }
+
+    // 615 non-partition branch (pMemoryPartitionHeap == NULL)
+    return NV_MIN((pMemoryManager->Ram.fbTotalMemSizeMb << 20),
+                  (pMemoryManager->Ram.fbOverrideSizeMb << 20))
+                  - (pKernelMemorySystem->fbOverrideStartKb << 10);
+}
+
+NvU64 bbMemmgrGetHeapFreeBytes
+(
+    OBJGPU *pGpu,
+    MemoryManager *pMemoryManager,
+    Heap *pHeap,
+    NvBool bIsPmaEnabled
+)
+{
+    NvU64 bytesFree = 0;
+
+    if (pGpu->getProperty(pGpu, PDB_PROP_GPU_ZERO_FB))
+    {
+#if defined(BB_NO_ZEROFB_PATCH)
+        NV_PRINTF(LEVEL_INFO, "[zero-FB, No local HEAP] HEAP_SIZE = 0\n");
+        return 0;
+#else
+        return BB_ZEROFB_REGION_BYTES; // same as total -> precharge 0
+#endif
+    }
+
+    // 615 non-MIG branches (memacct passes bIsMIG = NV_FALSE)
+    if (pHeap == NULL)
+        return 0;
+
+    if (bIsPmaEnabled)
+        pmaGetFreeMemory(pHeap->pPmaObject, &bytesFree);
+    else
+        heapGetFree(pHeap, &bytesFree);
+
+    return bytesFree;
 }

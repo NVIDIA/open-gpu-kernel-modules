@@ -5075,6 +5075,38 @@ compile_test() {
         ;;
 
 
+        dmem_cgrp_id)
+            #
+            # bb-patch: ported from 615 conftest.sh
+            # Check to see if the dmem cgroup type is available
+            #
+            # dmem_cgrp_id was added by commit id b168ed4 ("kernel/cgroup: Add "dmem"
+            # memory accounting cgroup") in 6.14
+            #
+            CODE="
+            #include <linux/cgroup.h>
+            enum cgroup_subsys_id cgrpid = dmem_cgrp_id;
+            "
+
+            compile_check_conftest "$CODE" "NV_DMEM_CGROUP_PRESENT" "" "types"
+        ;;
+
+        misc_cgrp_id)
+            #
+            # bb-patch: ported from 615 conftest.sh
+            # Check to see if the misc cgroup type is available
+            #
+            # misc_cgrp_id was added by commit id a72232e ("cgroup: Add misc cgroup
+            # controller") in 5.13
+            #
+            CODE="
+            #include <linux/cgroup.h>
+            enum cgroup_subsys_id cgrpid = misc_cgrp_id;
+            "
+
+            compile_check_conftest "$CODE" "NV_MISC_CGROUP_PRESENT" "" "types"
+        ;;
+
         is_vma_write_locked_has_mm_lock_seq_arg)
             #
             # Determine if __is_vma_write_locked() takes only a single
