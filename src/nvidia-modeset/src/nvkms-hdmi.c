@@ -2962,6 +2962,17 @@ void nvHdmiFrlSetConfig(NVDispEvoRec *pDispEvo, NvU32 head)
     NVHDMIPKT_RESULT ret;
     NvU32 retries = 0;
     const NvU32 MAX_RETRIES = 5;
+    /*
+     * A sink that is still waking from standby can fail every back-to-back
+     * attempt and then train fine a few seconds later.  Once the fallback
+     * below runs, nothing above NVKMS knows the link is down, and only a
+     * full modeset trains it again, so keep retrying with exponentially
+     * growing delays first: 50 ms doubling to 3.2 s, 6.35 s in total.
+     */
+    NvU32 backoffRetries = 0;
+    const NvU32 MAX_BACKOFF_RETRIES = 7;
+    NvU32 backoffUsec = 50000;
+    NvU32 backoffTotalUsec = 0;
 
     if (pFrlConfig->frlRate == HDMI_FRL_DATA_RATE_NONE) {
         return;
@@ -2976,6 +2987,27 @@ void nvHdmiFrlSetConfig(NVDispEvoRec *pDispEvo, NvU32 head)
                                   NV_FALSE /* bFakeLt */,
                                   pFrlConfig);
     } while (ret != NVHDMIPKT_SUCCESS && retries++ < MAX_RETRIES);
+
+    while (ret != NVHDMIPKT_SUCCESS && backoffRetries < MAX_BACKOFF_RETRIES) {
+        nvkms_usleep(backoffUsec);
+        backoffTotalUsec += backoffUsec;
+        backoffUsec *= 2;
+        backoffRetries++;
+
+        ret = NvHdmi_SetFRLConfig(pDevEvo->hdmiLib.handle,
+                                  pDispEvo->displayOwner,
+                                  pHeadState->activeRmId,
+                                  NV_FALSE /* bFakeLt */,
+                                  pFrlConfig);
+    }
+
+    if (backoffRetries != 0) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                     "HDMI FRL link training %s after %u delayed retries "
+                     "over %u ms.",
+                     (ret == NVHDMIPKT_SUCCESS) ? "succeeded" : "failed",
+                     backoffRetries, backoffTotalUsec / 1000);
+    }
 
     if (ret != NVHDMIPKT_SUCCESS) {
         nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
