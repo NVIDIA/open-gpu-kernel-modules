@@ -424,6 +424,9 @@ namespace DisplayPort
         // Disable FEC for DP_MST Tunneling via regkey
         bool bDisableDpMstTunnelingFec;
 
+        // Disable the notifyAttachBegin early exit on an offline DP tunnel sink via regkey
+        bool bDisableDpTunNabEarlyExit;
+
         // Save link config before entering PSR.
         LinkConfiguration psrLinkConfig;
 
@@ -500,6 +503,7 @@ namespace DisplayPort
         virtual void handleEdidWARs(Edid &edid, DiscoveryManager::Device &device){};
         void applyRegkeyOverrides(const DP_REGKEY_DATABASE &dpRegkeyDatabase);
         bool isInternalDpTunnelTbt3Downstream();
+        bool isDpTunnelSinkOfflineForNab();
 
         ResStatusNotifyMessage ResStatus;
 

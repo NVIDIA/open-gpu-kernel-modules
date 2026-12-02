@@ -514,7 +514,6 @@ ksmdbgssnFreeCallback_IMPL
     _ksmdbgssnCleanup(pKernelSMDebuggerSession, pGpu, NV_TRUE);
 }
 
-#if 1
 static NV_STATUS
 _ksmdbgssnCheckTargetChannelAccess
 (
@@ -581,7 +580,6 @@ _ksmdbgssnCheckTargetChannelAccess
 
     return NV_ERR_INSUFFICIENT_PERMISSIONS;
 }
-#endif // 1
 
 NV_STATUS
 ksmdbgssnControl_Prologue_IMPL
@@ -591,7 +589,6 @@ ksmdbgssnControl_Prologue_IMPL
     RS_RES_CONTROL_PARAMS_INTERNAL *pParams
 )
 {
-#if 1
     NvHandle hTargetChannel = NV01_NULL_OBJECT;
 
     switch (pParams->cmd)
@@ -614,7 +611,6 @@ ksmdbgssnControl_Prologue_IMPL
 
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         _ksmdbgssnCheckTargetChannelAccess(pKernelSMDebuggerSession, pCallContext, hTargetChannel));
-#endif // 1
 
     return rmresControl_Prologue_IMPL(staticCast(pKernelSMDebuggerSession, RmResource), pCallContext, pParams);
 }

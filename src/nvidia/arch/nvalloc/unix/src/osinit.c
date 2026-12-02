@@ -1516,6 +1516,11 @@ RmSetupMipiCalRegisters(
     return NV_OK;
 }
 
+NvBool osTdispIsTdiInRunState(OBJGPU *pGpu)
+{
+    return os_is_tdisp_tdi_run_state(NV_GET_NV_STATE(pGpu));
+}
+
 static void
 RmSetupRegisters(
     nv_state_t *nv,
@@ -1536,7 +1541,6 @@ RmSetupRegisters(
                 nv->fb->cpu_address, nv->fb->size);
     }
 
-#if defined(NV_LINUX)
     if (os_tdisp_enabled &&
         os_is_tdisp_tdi_run_state(nv))
     {
@@ -1552,7 +1556,6 @@ RmSetupRegisters(
         nv->regs->map_u = (nv_phwreg_t)nv->regs->map;
     }
     else
-#endif
     {
         nv_os_map_kernel_space(nv, nv->regs);
     }

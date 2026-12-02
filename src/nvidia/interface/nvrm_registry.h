@@ -1664,6 +1664,18 @@
 #define NV_REG_INTERNAL_PANEL_DISCONNECTED_ENABLE   0x00000001
 #define NV_REG_INTERNAL_PANEL_DISCONNECTED_DEFAULT  RM_REG_INTERNAL_PANEL_DISCONNECTED_DISABLE
 
+// Type DWORD
+// Linux only. Override the eDP PWM generator bit count used for AUX
+// brightness: physical RM replaces the panel's 0x725 (Pn Min) and 0x726
+// (Pn Max) caps with this value, so DPCD 0x722/0x723 is scaled to 2^N-1.
+// For TCONs whose advertised bit count does not match the width they
+// apply (bug 6925782). Read by CPU-RM, passed to GSP-RM in
+// INIT_BRIGHTC_STATE_LOAD.
+// 0    - Default (use panel caps)
+// 1~16 - bit count (AUX brightness supports at most 16 bits)
+#define NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE             "RMEdpPwmGenBitCountOverride"
+#define NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE_DEFAULT     (0x00000000)
+
 #define NV_REG_STR_RM_ENABLE_AGGRESSIVE_VBLANK          "RmEnableAggressiveVblank"
 // Type DWORD
 // Encoding Boolean
@@ -3651,13 +3663,13 @@
 //
 // Type: DWORD
 // Regkey to set GSP-RM Log buffer size for TASK_RM.
-// Default value: 256KB RM debug log on develop/debug builds, 64KB RM debug log on release builds
+// Default value: 512KB RM debug log on develop/debug builds, 512KB RM debug log on release builds
 //
 #define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM                    "RmGspLogBufferSizeTaskRm"
 #if defined(DEBUG) || defined(DEVELOP)
-#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x40000
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x80000
 #else
-#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x10000
+#define NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_RM_DEFAULT    0x80000
 #endif
 
 //

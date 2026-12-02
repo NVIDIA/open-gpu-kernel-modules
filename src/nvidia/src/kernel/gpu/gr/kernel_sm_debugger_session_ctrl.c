@@ -76,7 +76,6 @@ _nv83deCtrlCmdFetchVAS(RsClient *pClient, NvU32 hChannel, OBJVASPACE **ppVASpace
     return NV_OK;
 }
 
-#if 1
 static NV_STATUS
 _nv83deCheckMemoryBacking
 (
@@ -102,7 +101,6 @@ _nv83deCheckMemoryBacking
 
     return NV_OK;
 }
-#endif // 1
 
 static NV_STATUS
 _nv8deCtrlCmdReadWriteSurface
@@ -147,12 +145,10 @@ _nv8deCtrlCmdReadWriteSurface
                                      virtAddr, &pDmaMappingInfo),
                 NV_ERR_INVALID_ARGUMENT);
 
-#if 1
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                 _nv83deCheckMemoryBacking(pMemoryManager, pDmaMappingInfo->pMemDesc));
             NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
                 CliCheckDmaMappingAccess(pDmaMappingInfo, bWrite));
-#endif // 1
 
             NvU64 offsetInMapping = virtAddr - pDmaMappingInfo->DmaOffset;
             // Validate offset is within mapping bounds to prevent integer underflow
@@ -483,13 +479,11 @@ _nv83deCtrlCmdDebugAccessMemory
     if (pMemDesc == NULL)
         return NV_ERR_INVALID_STATE;
 
-#if 1
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         _nv83deCheckMemoryBacking(GPU_GET_MEMORY_MANAGER(pTargetGpu), pMemDesc));
     NV_CHECK_OR_RETURN(LEVEL_ERROR,
         (accessType != GRDBG_MEM_ACCESS_TYPE_WRITE) || !memdescIsReadOnlyForDevice(pMemDesc),
         NV_ERR_INSUFFICIENT_PERMISSIONS);
-#endif // 1
 
     // Sanity-check the requested size
     if ((length == 0) || (!portSafeAddU64(offset, length, &totalLength)))

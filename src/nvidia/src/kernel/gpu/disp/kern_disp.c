@@ -473,6 +473,7 @@ kdispInitBrightcStateLoad_IMPL(OBJGPU *pGpu,
     NvU32 status = NV_ERR_NOT_SUPPORTED;
     RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
     NvBool bInternalSkuFuseEnabled;
+    NvU32  edpPwmGenBitCountOverride = 0U;
 
     // Skip ACPI _DSM backlight control if internal SKU fuse is enabled
     bInternalSkuFuseEnabled = gpuIsInternalSkuFuseEnabled_HAL(pGpu);
@@ -487,6 +488,18 @@ kdispInitBrightcStateLoad_IMPL(OBJGPU *pGpu,
 
     // The Unix client has no nits interface; physical RM arms the PWM fallback instead.
     pBrightcInfo->bNitsPwmFallbackEnabled = RMCFG_FEATURE_PLATFORM_UNIX;
+
+    //
+    // Linux only: eDP PWM generator bit count override from the regkey.
+    // pBrightcInfo is zeroed above, so an unset regkey or a non-Unix client
+    // sends 0 and physical RM keeps the panel caps.
+    //
+    if (RMCFG_FEATURE_PLATFORM_UNIX &&
+        (osReadRegistryDword(pGpu, NV_REG_STR_RM_EDP_PWMGEN_BIT_COUNT_OVERRIDE,
+                             &edpPwmGenBitCountOverride) == NV_OK))
+    {
+        pBrightcInfo->edpPwmGenBitCountOverride = edpPwmGenBitCountOverride;
+    }
 
     pBrightcInfo->status = status;
     if ((pKernelDisplay != NULL)

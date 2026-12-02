@@ -86,6 +86,28 @@ bool MessageManager::send(MessageManager::Message * message, NakData & nakData)
         nakData = completion.nakData;
         return false;
     }
+
+    //
+    // post() drops the message while paused, so waiting here would only burn
+    // DPCD_MESSAGE_REPLY_TIMEOUT and then call expired() on a message that was
+    // never sent. post() also clears parent, so expired() would trip its own
+    // DP_ASSERT(parent) on checked builds.
+    //
+    // Report NakUndefined rather than NakTimeout: callers treat a timeout as
+    // "try again" (see DeviceImpl::inferLeafLink() and inferPathConstraints(),
+    // which loop 7 times on NakDefer/NakTimeout), but nothing can be
+    // transmitted until resume, so they must fail out on the first attempt.
+    //
+    if (isPaused)
+    {
+        DP_PRINTF(DP_WARNING, "DP-MM> MessageManager is paused, SBM request failed (ID = %02X)",
+                  message->requestIdentifier);
+        completion.nakData.reason = NakUndefined;
+        completion.failed = true;
+        nakData = completion.nakData;
+        return false;
+    }
+
     post(message, &completion);
     startTime = timer->getTimeUs();
     sendDepth++;
@@ -150,6 +172,66 @@ bool MessageManager::send(MessageManager::Message * message, NakData & nakData)
     return !completion.failed;
 }
 
+//
+// Drop every message still queued on messageList.
+//
+// A live asynchronous request still has an owner waiting on it. The nonblocking
+// Device::getCurrentLinkConfig() path posts an EPR, sets eprPending and expects
+// exactly one terminal callback to clear that flag, notify the client and free
+// the request. Detaching the sink silently would strand all three: eprPending
+// latches true, the EnumPathResMessage leaks because ~DeviceImpl() does not free
+// it, and every later query on a reused DeviceImpl returns WARNING_PENDING.
+//
+// So fail each message back to its owner, while that owner is still valid, the
+// same way ~MessageManager() does. isPaused is already set, so a re-entrant
+// post() from inside the callback is a no-op.
+//
+// Each message is detached before its owner is notified: clear() cancels the
+// reply timer, both splitters and any deferredCompletions entry holding this
+// message, then unlinks it. That matters because processDeferredCompletions()
+// asserts parent == this before invoking the sink it captured, so a deferred
+// entry outliving the unlink would both trip the assert and virtual-call the
+// very sink this change exists to stop using. Dropping sink first keeps a
+// re-entrant path from notifying the same owner twice.
+//
+// Drain by head rather than with a saved next-pointer: messageFailed() can
+// re-enter and unlink or free arbitrary siblings, so the iteration state has to
+// live in the callback-stable list anchor, for the same reason ~MessageManager()
+// drains these queues that way.
+//
+// See bug 6612564.
+//
+void MessageManager::clearOutstandingMessages(List & messageList)
+{
+    NakData nakUndef;
+    nakUndef.reason = NakUndefined;
+
+    while (!messageList.isEmpty())
+    {
+        Message                   * m    = (Message *)messageList.front();
+        Message::MessageEventSink * sink = m->sink;
+
+        m->sink = NULL;
+        m->clear();
+
+        if (sink)
+            sink->messageFailed(m, &nakUndef);
+    }
+}
+
+void MessageManager::pause()
+{
+    isPaused = true;
+
+    //
+    // Clear outstanding messages so a discovery retry / send timeout after
+    // suspend cannot invoke a stale MessageEventSink (bug 6612564).
+    //
+    clearOutstandingMessages(notYetSentDownRequest);
+    clearOutstandingMessages(notYetSentUpReply);
+    clearOutstandingMessages(awaitingReplyDownRequest);
+}
+
 bool MessageManager::send(MessageManager::Message * message, Message::MessageEventSink * sink)
 {
     if (isBeingDestroyed)
@@ -175,6 +257,35 @@ bool MessageManager::send(MessageManager::Message * message, Message::MessageEve
         }
         return false;
     }
+
+    if (isPaused)
+    {
+        DP_PRINTF(DP_WARNING, "DP-MM> MessageManager is paused, SBM request failed (ID = %02X)",
+                  message->requestIdentifier);
+        //
+        // Every other exit from this overload reports through the sink, and its
+        // callers ignore the return value entirely - discovery, EDID and
+        // DisplayID 2.x reads are driven purely by the callback - so a silent
+        // false would leave those state machines waiting forever.
+        //
+        // Reporting here is safe: the sink parameter is the caller's own live
+        // pointer, not message->sink, which is the stale one expired() used to
+        // dereference.
+        //
+        // NakUndefined rather than NakTimeout, for the same reason as the
+        // blocking overload above: BranchDetection and SinkDetection retry on
+        // NakDefer/NakTimeout/NakLinkFailure, and nothing can be transmitted
+        // until resume.
+        //
+        completion.nakData.reason = NakUndefined;
+        completion.failed = true;
+        if (sink)
+        {
+            sink->messageFailed(message, &completion.nakData);
+        }
+        return false;
+    }
+
     post(message, &completion);
     startTime = timer->getTimeUs();
     sendDepth++;
@@ -645,7 +756,17 @@ void MessageManager::post(Message * message, Message::MessageEventSink * sink, b
         return;
 
     if (isPaused)
+    {
+        //
+        // The message is not queued, so drop the sink/parent left over from a
+        // previous use of this object. Message instances are reused across
+        // retries (e.g. BranchDetection::linkAddressMessage), and a stale sink
+        // surviving here is what expired() used to virtual-call (bug 6612564).
+        //
+        message->sink = NULL;
+        message->parent = NULL;
         return;
+    }
 
     //
     //  Initialize the fields

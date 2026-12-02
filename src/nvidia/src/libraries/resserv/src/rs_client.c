@@ -1799,6 +1799,26 @@ clientAddAccessBackRef_IMPL
     return NV_OK;
 }
 
+void
+clientRemoveAccessBackRef_IMPL
+(
+    RsClient      *pClient,
+    RsResourceRef *pResourceRef
+)
+{
+    AccessBackRefListIter it = listIterAll(&pClient->accessBackRefList);
+
+    while (listIterNext(&it))
+    {
+        if ((it.pValue->hClient == pResourceRef->pClient->hClient) &&
+            (it.pValue->hResource == pResourceRef->hResource))
+        {
+            listRemove(&pClient->accessBackRefList, it.pValue);
+            return;
+        }
+    }
+}
+
 void clientFreeAccessBackRefs_IMPL
 (
     RsClient *pClient,

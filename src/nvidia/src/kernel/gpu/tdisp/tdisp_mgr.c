@@ -44,10 +44,7 @@ _tdispmgrIsTdiInRunState
     OBJGPU *pGpu
 )
 {
-    NvU32 dvsecTdiState = 0;
-
-    return (gpuReadBusConfigReg_HAL(pGpu, NV_TDISP_DVSEC0_HEADER_2_AND_GENERAL, &dvsecTdiState) == NV_OK) &&
-           (NV_TDISP_DVSEC0_TDI_STATE(dvsecTdiState) == NV_TDISP_DVSEC0_TDI_STATE_RUN);
+    return osTdispIsTdiInRunState(pGpu);
 }
 
 NV_STATUS
@@ -145,7 +142,7 @@ tdispmgrConstructEngine_IMPL
     {
         if (_tdispmgrIsTdiInRunState(pGpu))
         {
-            // Driver reload loses TdispMgr state; DVSEC RUN means TSM accept completed.
+            // Driver reload loses TdispMgr state; restore RUN from the platform query.
             pTdispMgr->bRunState = NV_TRUE;
         }
     }

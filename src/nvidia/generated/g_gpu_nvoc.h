@@ -3156,6 +3156,16 @@ static inline NvBool gpuIsTdispFeatureEnabled(struct OBJGPU *pGpu) {
 #define gpuIsTdispFeatureEnabled(pGpu) gpuIsTdispFeatureEnabled_IMPL(pGpu)
 #endif // __nvoc_gpu_h_disabled
 
+NvBool gpuIsTdiErrorReceived_IMPL(struct OBJGPU *pGpu);
+#ifdef __nvoc_gpu_h_disabled
+static inline NvBool gpuIsTdiErrorReceived(struct OBJGPU *pGpu) {
+    NV_ASSERT_FAILED_PRECOMP("OBJGPU was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_gpu_h_disabled
+#define gpuIsTdiErrorReceived(pGpu) gpuIsTdiErrorReceived_IMPL(pGpu)
+#endif // __nvoc_gpu_h_disabled
+
 NvBool gpuIsCCFeatureEnabled_IMPL(struct OBJGPU *pGpu);
 #ifdef __nvoc_gpu_h_disabled
 static inline NvBool gpuIsCCFeatureEnabled(struct OBJGPU *pGpu) {

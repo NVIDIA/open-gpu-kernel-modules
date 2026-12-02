@@ -82,6 +82,8 @@ void uvm_hal_hopper_arch_init_properties(uvm_parent_gpu_t *parent_gpu)
 
     parent_gpu->access_bits_supported = true;
 
+    parent_gpu->thrashing_lapse_adjustment_supported = true;
+
     parent_gpu->has_clear_faulted_channel_sw_method = true;
 
     parent_gpu->has_clear_faulted_channel_method = false;

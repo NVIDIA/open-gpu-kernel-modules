@@ -3499,7 +3499,6 @@ NvBool memdescGetFlag
     return !!(pMemDesc->_flags & flag);
 }
 
-#if 1
 /*!
  * @brief Check device write protection on a descriptor and its backing descriptors.
  *
@@ -3525,7 +3524,6 @@ memdescIsReadOnlyForDevice
 
     return NV_FALSE;
 }
-#endif // 1
 
 /*!
  *  @brief Set value of specified flag

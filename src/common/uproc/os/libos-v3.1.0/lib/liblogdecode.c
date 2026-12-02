@@ -87,6 +87,9 @@
 
 #    define SYM_DECODED_LINE_MAX_SIZE 1024
 
+// The nowrap nvlog buffer only captures the first records, so cap it at 64KB.
+#    define LIBOS_LOG_NOWRAP_MAX_SIZE 0x10000
+
 // These defines assume RISCV with -mabi=lp64/lp64f/lp64d
 #    define LOG_INT_MAX     NV_S32_MAX
 #    define LOG_UINT_MAX    NV_U32_MAX
@@ -2091,7 +2094,7 @@ void libosLogSetupMergedNvlog(
     if (!bFoundPreserved)
     {
         status = nvlogAllocBuffer(
-            LIBOS_LOG_NVLOG_BUFFER_SIZE(mergedBufferSize), libosNoWrapBufferFlags,
+            LIBOS_LOG_NVLOG_BUFFER_SIZE(NV_MIN(mergedBufferSize, LIBOS_LOG_NOWRAP_MAX_SIZE)), libosNoWrapBufferFlags,
             tag,
             &hNvLogNoWrap);
 
@@ -2230,7 +2233,7 @@ void libosLogAddLogEx(LIBOS_LOG_DECODE *logDecode, void *buffer, NvU64 bufferSiz
     if (!bFoundPreserved)
     {
         status = nvlogAllocBuffer(
-            LIBOS_LOG_NVLOG_BUFFER_SIZE(bufferSize), libosNoWrapBufferFlags,
+            LIBOS_LOG_NVLOG_BUFFER_SIZE(NV_MIN(bufferSize, LIBOS_LOG_NOWRAP_MAX_SIZE)), libosNoWrapBufferFlags,
             tag,
             &pLog->hNvLogNoWrap);
 

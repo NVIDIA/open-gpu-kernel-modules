@@ -81,7 +81,6 @@
 #if defined(NV_SEQ_READ_ITER_PRESENT)
 #include <linux/uio.h>
 #include <linux/seq_file.h>
-#include <linux/kernfs.h>
 #endif
 
 #include <linux/dmi.h>              /* System DMI info */
@@ -5752,41 +5751,10 @@ NV_STATUS NV_API_CALL nv_indicate_idle(
     nv_state_t *nv
 )
 {
-#if NV_FILESYSTEM_ACCESS_AVAILABLE
 #if defined(NV_PM_RUNTIME_AVAILABLE)
     nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
-    struct device *dev = nvl->dev;
-    struct file *file = nvl->sysfs_config_file;
-    loff_t f_pos = 0;
-    char buf;
 
-    pm_runtime_put_noidle(dev);
-
-#if defined(NV_SEQ_READ_ITER_PRESENT)
-    {
-        struct kernfs_open_file *of = ((struct seq_file *)file->private_data)->private;
-        struct kernfs_node *kn;
-
-        mutex_lock(&of->mutex);
-        kn = of->kn;
-        if (kn != NULL && atomic_inc_unless_negative(&kn->active))
-        {
-            if ((kn->attr.ops != NULL) && (kn->attr.ops->read != NULL))
-            {
-                kn->attr.ops->read(of, &buf, 1, f_pos);
-            }
-            atomic_dec(&kn->active);
-        }
-        mutex_unlock(&of->mutex);
-    }
-#else
-    kernel_read(file, &buf, 1, &f_pos);
-#endif
-
-    return NV_OK;
-#else
-    return NV_ERR_NOT_SUPPORTED;
-#endif
+    return nv_pm_runtime_put(nvl);
 #else
     return NV_ERR_NOT_SUPPORTED;
 #endif
@@ -5829,7 +5797,7 @@ NvBool NV_API_CALL nv_dynamic_power_available(
 {
 #if defined(NV_PM_RUNTIME_AVAILABLE)
     nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
-    return nvl->sysfs_config_file != NULL;
+    return nv_pm_runtime_available(nvl);
 #else
     return NV_FALSE;
 #endif

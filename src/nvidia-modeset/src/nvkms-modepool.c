@@ -949,6 +949,10 @@ static NvBool IsDisplayPortFailSafeMode(
         return FALSE;
     }
 
+    if (nvConnectorIsInternal(pDpyEvo->pConnectorEvo)) {
+        return FALSE;
+    }
+
     /*
      * DisplayPort requires the source to support this fail-safe mode even
      * when it is not advertised in the EDID.

@@ -3288,6 +3288,7 @@ exit:
 
     if (bDegrade)
     {
+        portAtomicSetU32(&pInfo->aborted, 1U);
         osRemove1HzCallback(pGpu, knvlinkUncontainedErrorRecoveryReadyCheck_WORKITEM, pArgs);
         if (bUncontainedActive)
         {
@@ -3472,6 +3473,41 @@ cleanup:
     portMemFree(pInfo);
 }
 
+static NvBool
+_knvlinkIsValidLfmTrafficQuiesceAction
+(
+    OBJGPU *pGpu,
+    KernelNvlink *pKernelNvlink,
+    NvU32 action
+)
+{
+    NVLINK_RESILIENCY_INFO *pResiliencyInfo = gpumgrGetNvlinkResiliencyInfo(gpuGetDBDF(pGpu));
+    if (pResiliencyInfo == NULL)
+    {
+        return NV_FALSE;
+    }
+
+    NvU32 state = portAtomicOrU32(&pResiliencyInfo->quiesceTraffic.state, 0);
+
+    // Resume Traffic can only be taken if RM has sent QUIESCE_TRAFFIC_DONE to LFM
+    if (NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_RESUME_TRAFFIC == action &&
+        portAtomicOrU32(&pResiliencyInfo->active, 0) != 0 &&
+        state == NVLINK_QUIESCE_TRAFFIC_INFO_STATE_QUIESCE_TRAFFIC_PENDING_LFM_ACTION)
+    {
+        return NV_TRUE;
+    }
+    
+    // Quiesce Traffic is always valid
+    if (NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_QUIESCE_TRAFFIC == action)
+    {
+        return NV_TRUE;
+    }
+
+    NV_PRINTF(LEVEL_ERROR, "Invalid LFM action 0x%x for current traffic quiesce state 0x%x\n",
+        action, state);
+    return NV_FALSE;
+}
+
 NV_STATUS
 knvlinkTrafficQuiesceAction_IMPL
 (
@@ -3489,15 +3525,23 @@ knvlinkTrafficQuiesceAction_IMPL
         return NV_ERR_INVALID_STATE;
     }
 
+    if (!_knvlinkIsValidLfmTrafficQuiesceAction(pGpu, pKernelNvlink, action))
+    {
+        return NV_ERR_INVALID_REQUEST;
+    }
+
     switch (action)
     {
         case NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_QUIESCE_TRAFFIC:
         {
-            if (portAtomicCompareAndSwapU32(&pResiliencyInfo->bPendingLfmTrafficQuiesce, 1U, 0U) == 0)
+            // If bPendingLfmTrafficQuiesce is set, then return since workitem is already queued
+            if (portAtomicOrU32(&pResiliencyInfo->bPendingLfmTrafficQuiesce, 0) != 0)
             {
-                NV_PRINTF(LEVEL_INFO, "NVLINK traffic quiesce action %d is already in progress, skipping\n", action);
-                return NV_ERR_INVALID_STATE;
+                return NV_OK;
             }
+            // otherwise set the pending flag and kick off workitem to quiesce traffic
+            portAtomicSetU32(&pResiliencyInfo->bPendingLfmTrafficQuiesce, 1U);
+
             // Fall through
         }
         case NV2080_CTRL_INTERNAL_NVLINK_LFM_RM_ACTION_RESUME_TRAFFIC:
@@ -4667,6 +4711,35 @@ knvlinkGetRemapTableInformationV2_IMPL
 }
 
 /*!
+ * @brief Check if NVLink traffic from a GPU can target the GPU itself
+ *        (UC loopback), so the GPU needs an NVLE key for its self pair.
+ *        UC loopback over the fabric is enabled by FM (UC loopback cap).
+ *
+ * @param[in] pGpu           OBJGPU pointer
+ * @param[in] pKernelNvlink  KernelNvlink pointer
+ *
+ * @return NV_TRUE if UC loopback is possible
+ */
+static NvBool
+_knvlinkIsUcLoopbackPossible
+(
+    OBJGPU       *pGpu,
+    KernelNvlink *pKernelNvlink
+)
+{
+    NvU64 fmCaps = 0;
+
+    // Keep NVLE qual mode (MODS) unchanged: it does not use the self pair
+    if (knvlinkIsNvleQualModeEnabled(pGpu, pKernelNvlink))
+    {
+        return NV_FALSE;
+    }
+
+    return (gpuFabricProbeGetfmCaps(pGpu->pGpuFabricProbeInfoKernel, &fmCaps) == NV_OK) &&
+           (fmCaps & NVLINK_INBAND_FM_CAPS_UC_LOOPBACK_ENABLED);
+}
+
+/*!
  * Update the nvlink topology with LID information for NVLE. Then validate the remap
  * table and lock it to prevent MSE from from making any nvlink config updates.
  *
@@ -4830,6 +4903,26 @@ knvlinkSetupNvleRemapTables_IMPL
                 continue;
             }
 
+            //
+            // The self pair needs this GPU's ALID and CLIDs in its remap table, and both
+            // are set up here, before the remap table is locked, along with the remap
+            // table checks. The pair loop below does not run for a single GPU, so do it
+            // for each GPU that needs a self-pair key.
+            //
+            if (_knvlinkIsUcLoopbackPossible(pGpu0, pKernelNvlink0))
+            {
+                NvU32 selfRemapEntryStart;
+
+                for (selfRemapEntryStart = 0;
+                     selfRemapEntryStart < NV2080_CTRL_NVLINK_MAX_REMAP_TABLE_ENTRIES_V2;
+                     selfRemapEntryStart += NV2080_CTRL_NVLINK_REMAP_TABLE_ENTRIES_CHUNK)
+                {
+                    NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+                        knvlinkGetRemapTableInformationV2(pGpu0, pKernelNvlink0, selfRemapEntryStart,
+                                                          selfRemapEntryStart + NV2080_CTRL_NVLINK_REMAP_TABLE_ENTRIES_CHUNK - 1));
+                }
+            }
+
             for (gpuInst1 = gpuInst0+1; gpuInst1 < NV_MAX_DEVICES; gpuInst1++)
             {
                 pGpu1 = gpumgrGetGpu(gpuInst1);
@@ -4917,13 +5010,24 @@ knvlinkSetupNvleRemapTables_IMPL
                 continue;
             }
 
-            for (gpuInst1 = gpuInst0+1; gpuInst1 < NV_MAX_DEVICES; gpuInst1++)
+            //
+            // Include the self pair when UC loopback is enabled: NVLink traffic can
+            // then target the GPU itself, and MSE needs a key for it.
+            //
+            NvBool bShouldProgramSelfPairKey = _knvlinkIsUcLoopbackPossible(pGpu0, pKernelNvlink0);
+
+            for (gpuInst1 = gpuInst0; gpuInst1 < NV_MAX_DEVICES; gpuInst1++)
             {
                 pGpu1 = gpumgrGetGpu(gpuInst1);
                 if (pGpu1 && (gpuIsStateLoaded(pGpu1) || gpuIsStateLoading(pGpu1)))
                 {
                     pKernelNvlink1 = GPU_GET_KERNEL_NVLINK(pGpu1);
                     if (pKernelNvlink1 == NULL)
+                    {
+                        continue;
+                    }
+
+                    if ((pGpu1 == pGpu0) && !bShouldProgramSelfPairKey)
                     {
                         continue;
                     }
@@ -4950,16 +5054,20 @@ knvlinkSetupNvleRemapTables_IMPL
                         return status;
                     }
 
-                    status = knvlinkSetupEncryptionKeys(pGpu1, pKernelNvlink1,
-                                                        knvlinkGetALID(pGpu1, pKernelNvlink1),
-                                                        knvlinkGetALID(pGpu0, pKernelNvlink0),
-                                                        &pKernelNvlink1->platformInfo,
-                                                        &pKernelNvlink0->platformInfo,
-                                                        nvleKey);
-                    if (status != NV_OK)
+                    // The self pair has a single direction
+                    if (pGpu1 != pGpu0)
                     {
-                        portMemSet((NvU8 *)&nvleKey, 0, sizeof(nvleKey));
-                        return status;
+                        status = knvlinkSetupEncryptionKeys(pGpu1, pKernelNvlink1,
+                                                            knvlinkGetALID(pGpu1, pKernelNvlink1),
+                                                            knvlinkGetALID(pGpu0, pKernelNvlink0),
+                                                            &pKernelNvlink1->platformInfo,
+                                                            &pKernelNvlink0->platformInfo,
+                                                            nvleKey);
+                        if (status != NV_OK)
+                        {
+                            portMemSet((NvU8 *)&nvleKey, 0, sizeof(nvleKey));
+                            return status;
+                        }
                     }
 
                     // Always be sure to scrub P2P key regardless of success

@@ -3493,6 +3493,12 @@ subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL
                                   _INCORRECT_CONFIGURATION, _GPU_STATE_INVALID, healthMask);
     }
     else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
+                          _FABRIC_OUT_OF_SYNC, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _INCORRECT_CONFIGURATION, _FABRIC_OUT_OF_SYNC, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _INCORRECT_CONFIGURATION,
                           _NOT_SUPPORTED, mask))
     {
         healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
@@ -3517,6 +3523,32 @@ subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL
     {
         healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
                                   _PARTITION_ASSIGNED, _NOT_SUPPORTED, healthMask);
+    }
+
+    // Fabric Access Capacity
+    if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                     _NOT_SUPPORTED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _NOT_SUPPORTED, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _FULL, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _FULL, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _LIMITED, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _LIMITED, healthMask);
+    }
+    else if (FLD_TEST_DRF(LINK, _INBAND_FABRIC_HEALTH_MASK, _ACCESS_CAPACITY,
+                          _LIMITED_ADMIN_DISABLED_LINKS, mask))
+    {
+        healthMask |= FLD_SET_DRF(2080, _CTRL_GPU_FABRIC_HEALTH_MASK,
+                                  _ACCESS_CAPACITY, _LIMITED_ADMIN_DISABLED_LINKS, healthMask);
     }
 
     pParams->fabricHealthMask = healthMask;

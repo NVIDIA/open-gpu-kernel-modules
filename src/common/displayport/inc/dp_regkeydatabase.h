@@ -174,6 +174,13 @@
 #define NV_DP_REGKEY_DISABLE_DP_TUN_DIA_DPCD_REV_WAR "DISABLE_DP_TUN_DIA_DPCD_REV_WAR"
 
 //
+// Disable the notifyAttachBegin early exit that fails the modeset up front when
+// the sink behind an internal DP tunnel has stopped answering AUX.
+// The early exit is enabled by default.
+//
+#define NV_DP_REGKEY_DISABLE_DP_TUN_NAB_EARLY_EXIT "DISABLE_DP_TUN_NAB_EARLY_EXIT"
+
+//
 // Data Base used to store all the regkey values.
 // The actual data base is declared statically in dp_evoadapter.cpp.
 // All entries set to 0 before initialized by the first EvoMainLink constructor.
@@ -236,6 +243,7 @@ struct DP_REGKEY_DATABASE
     bool  bDisableDpTunLttprCapsChunkRead;
     bool  bDisableDpTunDiaDpcdRevWar;
     bool  bSkipDpLinkAssess;
+    bool  bDisableDpTunNabEarlyExit;
 };
 
 extern struct DP_REGKEY_DATABASE dpRegkeyDatabase;

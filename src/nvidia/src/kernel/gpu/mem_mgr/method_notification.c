@@ -99,11 +99,9 @@ static NV_STATUS notifyWriteNotifier
         return status;
     }
 
-#if 1
     NV_CHECK_OR_RETURN(LEVEL_ERROR,
         !NotifyXlate->bReadOnly && !memdescIsReadOnlyForDevice(NotifyXlate->pMemDesc),
         NV_ERR_INSUFFICIENT_PERMISSIONS);
-#endif // 1
 
     notifyFillNOTIFICATION(pGpu, pNotifyBuffer, Info32, Info16,
                            CompletionStatus, TimeSupplied, Time);
@@ -323,10 +321,8 @@ NV_STATUS notifyFillNotifierGPUVATimestamp
         return NV_ERR_INVALID_ADDRESS;
     }
 
-#if 1
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         CliCheckDmaMappingAccess(pDmaMappingInfo, NV_TRUE));
-#endif // 1
 
     offset = notifyGPUVA - pDmaMappingInfo->DmaOffset;
     if ((offset + sizeof(NOTIFICATION)) > pDmaMappingInfo->pMemDesc->Size)
@@ -433,10 +429,8 @@ NV_STATUS notifyFillNotifierMemoryTimestamp
     KernelBus *pKernelBus = GPU_GET_KERNEL_BUS(pGpu);
     TRANSFER_SURFACE surf = {0};
 
-#if 1
     NV_CHECK_OR_RETURN(LEVEL_ERROR, !memdescIsReadOnlyForDevice(pMemory->pMemDesc),
                        NV_ERR_INSUFFICIENT_PERMISSIONS);
-#endif // 1
 
     //
     // Check if there's already a CPU mapping we can use. If not, attempt to
@@ -579,10 +573,8 @@ NV_STATUS semaphoreFillGPUVATimestamp
         return NV_ERR_INVALID_ADDRESS;
     }
 
-#if 1
     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
         CliCheckDmaMappingAccess(pDmaMappingInfo, NV_TRUE));
-#endif // 1
 
     offset = semaphoreGPUVA - pDmaMappingInfo->DmaOffset;
     if ((offset + sizeof(NvGpuSemaphore)) > pDmaMappingInfo->pMemDesc->Size)

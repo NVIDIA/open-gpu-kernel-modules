@@ -134,6 +134,7 @@ ConnectorImpl::ConnectorImpl(MainLink * main, AuxBus * auxBus, Timer * timer, Co
       bDisableFecOnEdp(false),
       bDisableDpMstTunnelingNoVcpfWar(false),
       bDisableDpMstTunnelingFec(false),
+      bDisableDpTunNabEarlyExit(false),
       bDscCapBasedOnParent(false),
       allocatedDpTunnelBw(0),
       inTransitionHeadMask(0x0),
@@ -264,6 +265,7 @@ void ConnectorImpl::applyRegkeyOverrides(const DP_REGKEY_DATABASE& dpRegkeyDatab
     this->bDisableDpMstTunnelingNoVcpfWar    = dpRegkeyDatabase.bDisableDpMstTunnelingNoVcpfWar;
     this->bDisableDpMstTunnelingFec          = dpRegkeyDatabase.bDisableDpMstTunnelingFec;
     this->bSkipDpLinkAssess                  = dpRegkeyDatabase.bSkipDpLinkAssess;
+    this->bDisableDpTunNabEarlyExit          = dpRegkeyDatabase.bDisableDpTunNabEarlyExit;
 }
 
 void ConnectorImpl::setPolicyModesetOrderMitigation(bool enabled)
@@ -4290,6 +4292,11 @@ bool ConnectorImpl::notifyAttachBegin(Group *                target,       // Gr
     if(!previousPlugged && !bClientForcedConnected && !main->isInternalPanelDynamicMuxCapable())
     {
         DP_PRINTF(DP_ERROR, "DP> notifyAttachBegin called when Plugged State is false!");
+        return false;
+    }
+
+    if (isDpTunnelSinkOfflineForNab())
+    {
         return false;
     }
 
@@ -10316,6 +10323,23 @@ bool ConnectorImpl::isInternalDpTunnelTbt3Downstream()
     return main->isInternalDpTunnelingSupported() &&
            hal->isDpInTunnelingSupported() &&
            (hal->getPhyRepeaterCount() == 0);
+}
+
+bool ConnectorImpl::isDpTunnelSinkOfflineForNab()
+{
+    if (bClientForcedConnected || bDisableDpTunNabEarlyExit ||
+        !main->isInternalDpTunnelingSupported() || !hal->isDpInTunnelingSupported())
+    {
+        return false;
+    }
+
+    hal->updateDPCDOffline();
+    if (hal->isDpcdOffline())
+    {
+        DP_PRINTF(DP_ERROR, "DP> notifyAttachBegin: DP tunnel sink not answering AUX, failing modeset");
+        return true;
+    }
+    return false;
 }
 
 bool ConnectorImpl::isDpInTunnelingPanelReplayOptimizationSupported()

@@ -124,7 +124,6 @@ CliUpdateMemoryMappingInfo
 // ****************************************************************************
 
 
-#if 1
 //
 // CliCheckDmaMappingAccess - Preserve DMA mapping permissions when RM accesses the backing directly
 //
@@ -151,7 +150,6 @@ CliCheckDmaMappingAccess
 
     return NV_OK;
 }
-#endif // 1
 
 //
 // CliUpdateDeviceMemoryMapping - Fill in RsCpuMapping fields for device memory mappings

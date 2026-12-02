@@ -943,6 +943,10 @@ struct uvm_gpu_struct
     // Placeholder for per-GPU performance heuristics information
     uvm_perf_module_data_desc_t perf_modules_data[UVM_PERF_MODULE_TYPE_COUNT];
 
+    // Dynamic Migration Threshold state. NULL when the feature is disabled or
+    // the GPU is not eligible.
+    uvm_perf_dynamic_threshold_t *dynamic_threshold;
+
     // Force pushbuffer's GPU VA to be >= 1TB; used only for testing purposes.
     bool uvm_test_force_upper_pushbuffer_segment;
 
@@ -1084,6 +1088,9 @@ struct uvm_parent_gpu_struct
     bool access_counters_serialize_clear_ops_by_type;
 
     bool access_bits_supported;
+
+    // Whether adaptive thrashing lapse adjustment is supported.
+    bool thrashing_lapse_adjustment_supported;
 
     // If true, a HW method can be used to clear a faulted channel.
     // If false, then the GPU supports clearing faulted channels using registers

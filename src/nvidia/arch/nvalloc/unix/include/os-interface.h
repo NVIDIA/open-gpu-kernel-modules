@@ -109,10 +109,8 @@ NV_STATUS   NV_API_CALL  os_pci_write_dword               (void *, NvU32, NvU32)
 NvBool      NV_API_CALL  os_pci_remove_supported          (void);
 void        NV_API_CALL  os_pci_remove                    (void *);
 void*       NV_API_CALL  os_map_kernel_space              (NvU64, NvU64, NvU32);
-#if defined(NV_LINUX)
 void*       NV_API_CALL  os_map_device_paddr_range_protected (NvU64, NvU64);
 NvBool      NV_API_CALL  os_is_tdisp_tdi_run_state        (void *nv_state);
-#endif
 void        NV_API_CALL  os_unmap_kernel_space            (void *, NvU64);
 NV_STATUS   NV_API_CALL  os_flush_cpu_cache_all           (void);
 NV_STATUS   NV_API_CALL  os_flush_user_cache              (void);

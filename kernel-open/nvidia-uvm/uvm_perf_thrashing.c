@@ -198,7 +198,7 @@ typedef struct
 
         NvU64                                 pin_ns;
 
-        NvS8                              lapse_stat;
+        NvS32                             lapse_stat;
     } params;
 
     uvm_va_space_t                         *va_space;
@@ -268,7 +268,7 @@ static unsigned uvm_perf_thrashing_pin_threshold = UVM_PERF_THRASHING_PIN_THRESH
 #define UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT_EMULATION (UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT * 800)
 
 #define UVM_PERF_THRASHING_LAPSE_USEC_MAX (UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT * 1000)
-#define UVM_PERF_THRASHING_LAPSE_USEC_MIN (UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT / 100)
+#define UVM_PERF_THRASHING_LAPSE_USEC_MIN 0
 
 // Lapse of time in microseconds that determines if two consecutive events on
 // the same page can be considered thrashing
@@ -418,6 +418,7 @@ static void thrashing_block_destroy_cb(uvm_va_space_t *va_space,
 static void thrashing_block_munmap_cb(uvm_va_space_t *va_space,
                                       uvm_perf_event_t event_id,
                                       uvm_perf_event_data_t *event_data);
+static void adjust_thrashing_lapse(va_space_thrashing_info_t *ti, NvU64 lapse, uvm_gpu_t *gpu);
 
 static uvm_perf_module_event_callback_desc_t g_callbacks_thrashing[] = {
     { UVM_PERF_EVENT_BLOCK_DESTROY, thrashing_block_destroy_cb },
@@ -1257,6 +1258,8 @@ void thrashing_event_cb(uvm_va_space_t *va_space, uvm_perf_event_t event_id, uvm
     NvU64 time_stamp;
     uvm_va_block_region_t region;
     uvm_read_duplication_policy_t read_duplication;
+    bool lapse_sampled = false;
+    uvm_gpu_t *gpu = NULL;
 
     UVM_ASSERT(g_uvm_perf_thrashing_enable);
 
@@ -1267,6 +1270,10 @@ void thrashing_event_cb(uvm_va_space_t *va_space, uvm_perf_event_t event_id, uvm
         address      = event_data->migration.address;
         bytes        = event_data->migration.bytes;
         processor_id = event_data->migration.dst;
+        if (UVM_ID_IS_GPU(event_data->migration.dst))
+            gpu = uvm_gpu_get(event_data->migration.dst);
+        else if (UVM_ID_IS_GPU(event_data->migration.src))
+            gpu = uvm_gpu_get(event_data->migration.src);
 
         // TODO: Bug 5138823: [uvm] Add support for thrashing detection and
         // mitigation for pageable memory
@@ -1322,6 +1329,8 @@ void thrashing_event_cb(uvm_va_space_t *va_space, uvm_perf_event_t event_id, uvm
         address      = event_data->revocation.address;
         bytes        = event_data->revocation.bytes;
         processor_id = event_data->revocation.proc_id;
+        if (UVM_ID_IS_GPU(processor_id))
+            gpu = uvm_gpu_get(processor_id);
 
         va_space_thrashing = va_space_thrashing_info_get(va_space);
         if (!va_space_thrashing->params.enable)
@@ -1374,6 +1383,13 @@ void thrashing_event_cb(uvm_va_space_t *va_space, uvm_perf_event_t event_id, uvm
 
         if (last_time_stamp == 0)
             continue;
+
+        // A single event can cover many pages. Vote only once so that the
+        // transfer size does not determine how quickly the lapse is adjusted.
+        if (!lapse_sampled && page_thrashing->num_thrashing_events >= va_space_thrashing->params.threshold) {
+            adjust_thrashing_lapse(va_space_thrashing, time_stamp - last_time_stamp, gpu);
+            lapse_sampled = true;
+        }
 
         if (time_stamp - last_time_stamp <= va_space_thrashing->params.lapse_ns) {
             UVM_PERF_SATURATING_INC(page_thrashing->num_thrashing_events);
@@ -1620,25 +1636,39 @@ static uvm_perf_thrashing_hint_t get_hint_for_migration_thrashing(va_space_thras
     return hint;
 }
 
-static void adjust_thrashing_lapse(va_space_thrashing_info_t *ti, NvU64 lapse)
+static void adjust_thrashing_lapse(va_space_thrashing_info_t *ti, NvU64 lapse, uvm_gpu_t *gpu)
 {
-    // If lapse is non-default, i.e. provided by user explicitly, don't adjust it
-    if (g_uvm_perf_thrashing_lapse_usec != UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT)
+    const NvU64 lapse_max_ns = UVM_PERF_THRASHING_LAPSE_USEC_MAX * 1000;
+    const NvU64 lapse_min_ns = UVM_PERF_THRASHING_LAPSE_USEC_MIN * 1000;
+
+    // Don't adjust the lapse if the event has no associated GPU, or if that GPU
+    // is pre-Hopper. If the lapse was provided by the user, don't adjust it.
+    if (!gpu ||
+        !gpu->parent->thrashing_lapse_adjustment_supported ||
+        g_uvm_perf_thrashing_lapse_usec != UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT)
         return;
 
     // Update statistics without if-else conditionals.
     ti->params.lapse_stat += 2 * !(lapse < ti->params.lapse_ns) - 1;
 
     // Voting capped exponential adjustment
-    if (ti->params.lapse_stat >= g_uvm_perf_lapse_vote_threshold &&
-        ti->params.lapse_ns < UVM_PERF_THRASHING_LAPSE_USEC_MAX * 1000)
-        ti->params.lapse_ns += min(ti->params.lapse_ns / 8, UVM_PERF_THRASHING_LAPSE_USEC_MAX / 10 * 1000);
-    else
-    if (-ti->params.lapse_stat <= -(int)g_uvm_perf_lapse_vote_threshold &&
-        ti->params.lapse_ns > UVM_PERF_THRASHING_LAPSE_USEC_MIN * 1000)
-        ti->params.lapse_ns -= max(ti->params.lapse_ns / 8, UVM_PERF_THRASHING_LAPSE_USEC_MIN * 1000);
-    else
+    if (ti->params.lapse_stat >= (NvS32)g_uvm_perf_lapse_vote_threshold) {
+        if (ti->params.lapse_ns < lapse_max_ns) {
+            NvU64 adjustment = min(ti->params.lapse_ns / 8, lapse_max_ns / 10);
+
+            ti->params.lapse_ns = min(ti->params.lapse_ns + adjustment, lapse_max_ns);
+        }
+    }
+    else if (ti->params.lapse_stat <= -(NvS32)g_uvm_perf_lapse_vote_threshold) {
+        if (ti->params.lapse_ns > lapse_min_ns) {
+            NvU64 adjustment = max(ti->params.lapse_ns / 8, lapse_min_ns);
+
+            ti->params.lapse_ns = max(ti->params.lapse_ns - adjustment, lapse_min_ns);
+        }
+    }
+    else {
         return;
+    }
 
     ti->params.lapse_stat /= 2;
 }
@@ -1745,8 +1775,6 @@ uvm_perf_thrashing_hint_t uvm_perf_thrashing_get_hint(uvm_va_block_t *va_block,
     UVM_ASSERT(!uvm_processor_mask_test(&page_thrashing->throttled_processors, requester));
 
     last_time_stamp = page_thrashing_get_time_stamp(page_thrashing);
-
-    adjust_thrashing_lapse(va_space_thrashing, time_stamp - last_time_stamp);
 
     // If the lapse since the last thrashing event is longer than a thrashing
     // lapse we are no longer thrashing
@@ -2050,7 +2078,9 @@ NV_STATUS uvm_perf_thrashing_init(void)
 
     INIT_THRASHING_PARAMETER_NONZERO(uvm_perf_thrashing_lapse_usec, UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT);
 
-    INIT_THRASHING_PARAMETER_NONZERO(uvm_perf_lapse_vote_threshold, UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT);
+    INIT_THRASHING_PARAMETER_NONZERO_MAX(uvm_perf_lapse_vote_threshold,
+                                         UVM_PERF_LAPSE_VOTE_THRESHOLD,
+                                         INT_MAX);
 
     INIT_THRASHING_PARAMETER_NONZERO_MAX(uvm_perf_thrashing_nap,
                                          UVM_PERF_THRASHING_NAP_DEFAULT,

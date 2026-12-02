@@ -150,6 +150,16 @@ nvdispapiCtrlCmdChannelCancelFlip_IMPL
         return status;
     }
 
+    //
+    // Any channel is kernel only and has no HW channel / pClientChannelTable entry.
+    // Its channel number (NV_PDISP_CHN_NUM_ANY) is not a valid table index.
+    //
+    if (internalChnClass == dispChnClass_Any)
+    {
+        NV_PRINTF(LEVEL_NOTICE, "Cancel flip not supported on ANY channel!\n");
+        return NV_ERR_INVALID_CHANNEL;
+    }
+
     if (kdispGetChannelNum_HAL(pKernelDisplay, internalChnClass, pParams->channelInstance, &dispChannelNum) != NV_OK)
     {
         NV_PRINTF(LEVEL_NOTICE, "kdispGetChannelNum_HAL failed!\n");

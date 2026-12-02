@@ -826,6 +826,11 @@ bool ConnectorImpl2x::notifyAttachBegin(Group *target, const DpModesetParams &mo
         return false;
     }
 
+    if (isDpTunnelSinkOfflineForNab())
+    {
+        return false;
+    }
+
     if(preferredLinkConfig.isValid())
     {
         bEnableFEC = preferredLinkConfig.bEnableFEC;
