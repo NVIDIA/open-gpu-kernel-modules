@@ -179,11 +179,71 @@ __nv_drm_plane_fence_cb(
     nv_drm_free(fence_data);
 }
 
+/*
+ * Tracks each display semaphore armed by __nv_drm_convert_in_fences() during
+ * a commit, so that slots can be cancelled if the commit fails before the
+ * hardware is programmed to consume them. Otherwise a failed modeset leaves
+ * semaphores in the ready state with no hardware flip to retire them; such
+ * slots can never be re-initialized and the semaphore pool is eventually
+ * exhausted, failing every subsequent fenced commit.
+ */
+struct nv_drm_armed_semaphore {
+    struct list_head list_entry;
+    NvU32 semaphore_index;
+    /*
+     * fence and fence_cb_data are NULL if the fence callback already ran
+     * (the fence was already signaled at commit time), in which case there
+     * is no callback to remove and the semaphore is already in the ready
+     * state.
+     */
+    struct dma_fence *fence;
+    struct nv_drm_plane_fence_cb_data *fence_cb_data;
+};
+
+static void __nv_drm_free_armed_semaphores(struct list_head *armed_semaphores)
+{
+    struct nv_drm_armed_semaphore *armed, *next;
+
+    list_for_each_entry_safe(armed, next, armed_semaphores, list_entry) {
+        list_del(&armed->list_entry);
+        nv_drm_free(armed);
+    }
+}
+
+static void __nv_drm_unwind_armed_semaphores(
+    struct nv_drm_device *nv_dev,
+    struct list_head *armed_semaphores)
+{
+    struct nv_drm_armed_semaphore *armed, *next;
+
+    list_for_each_entry_safe_reverse(armed, next, armed_semaphores, list_entry) {
+        if (armed->fence_cb_data != NULL) {
+            /*
+             * The dma fence layer serializes callback invocation against
+             * callback removal with the fence's lock, so if removal
+             * succeeds the callback will never run: the outstanding fence
+             * reference, callback data, and semaphore are ours to release.
+             * If removal fails, the callback already ran and freed the
+             * callback data; only the semaphore needs to be reset.
+             */
+            if (dma_fence_remove_callback(armed->fence,
+                                          &armed->fence_cb_data->dma_fence_cb)) {
+                dma_fence_put(armed->fence);
+                nv_drm_free(armed->fence_cb_data);
+            }
+        }
+        nvKms->cancelDisplaySemaphore(nv_dev->pDevice, armed->semaphore_index);
+        list_del(&armed->list_entry);
+        nv_drm_free(armed);
+    }
+}
+
 static int __nv_drm_convert_in_fences(
     struct nv_drm_device *nv_dev,
     nv_drm_atomic_state_base_t *state,
     struct drm_crtc *crtc,
-    struct drm_crtc_state *crtc_state)
+    struct drm_crtc_state *crtc_state,
+    struct list_head *armed_semaphores)
 {
     struct drm_plane *plane = NULL;
     struct drm_plane_state *plane_state = NULL;
@@ -192,6 +252,7 @@ static int __nv_drm_convert_in_fences(
     struct NvKmsKapiHeadRequestedConfig *head_req_config =
         &to_nv_crtc_state(crtc_state)->req_config;
     struct nv_drm_plane_fence_cb_data *fence_data;
+    struct nv_drm_armed_semaphore *armed;
     uint32_t semaphore_index;
     uint32_t idx_count;
     int ret, i;
@@ -283,6 +344,21 @@ static int __nv_drm_convert_in_fences(
             return -ENOMEM;
         }
 
+        armed = nv_drm_calloc(1, sizeof(*armed));
+
+        if (!armed) {
+            NV_DRM_DEV_LOG_ERR(
+                nv_dev,
+                "Failed to allocate tracking for plane fence semaphore");
+            nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
+            nv_drm_free(fence_data);
+            return -ENOMEM;
+        }
+
+        armed->semaphore_index = semaphore_index;
+        armed->fence = plane_state->fence;
+        armed->fence_cb_data = NULL;
+
         fence_data->nv_dev = nv_dev;
         fence_data->semaphore_index = semaphore_index;
 
@@ -295,17 +371,23 @@ static int __nv_drm_convert_in_fences(
             /* The fence is already signaled */
             __nv_drm_plane_fence_cb(plane_state->fence,
                                     &fence_data->dma_fence_cb);
-#if defined(fallthrough)
-            fallthrough;
-#else
-            /* Fallthrough */
-#endif
+            /*
+             * The callback ran synchronously and consumed the fence
+             * reference; keep tracking the semaphore so the slot can still
+             * be reclaimed if this commit fails before reaching hardware.
+             */
+            armed->fence = NULL;
+            plane_state->fence = NULL;
+            list_add_tail(&armed->list_entry, armed_semaphores);
+            break;
         case 0:
             /*
              * The plane state's fence reference has either been consumed or
              * belongs to the outstanding callback now.
              */
+            armed->fence_cb_data = fence_data;
             plane_state->fence = NULL;
+            list_add_tail(&armed->list_entry, armed_semaphores);
             break;
         default:
             NV_DRM_DEV_LOG_ERR(
@@ -314,6 +396,7 @@ static int __nv_drm_convert_in_fences(
             /* Fence callback registration failed */
             nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
             nv_drm_free(fence_data);
+            nv_drm_free(armed);
             return ret;
         }
     }
@@ -410,6 +493,7 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
     struct NvKmsKapiModeSetReplyConfig reply_config = { };
     struct drm_crtc *crtc;
     struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+    LIST_HEAD(armed_semaphores);
     int i;
     int ret;
 
@@ -478,9 +562,16 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
             ret = __nv_drm_convert_in_fences(nv_dev,
                                              state,
                                              crtc,
-                                             new_crtc_state);
+                                             new_crtc_state,
+                                             &armed_semaphores);
 
             if (ret != 0) {
+                /*
+                 * Semaphores armed for crtcs processed earlier in this loop
+                 * must be released: the request will never reach hardware,
+                 * so no flip will consume them.
+                 */
+                __nv_drm_unwind_armed_semaphores(nv_dev, &armed_semaphores);
                 return ret;
             }
         }
@@ -507,8 +598,16 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                                    requested_config,
                                    &reply_config,
                                    commit)) {
+        __nv_drm_unwind_armed_semaphores(nv_dev, &armed_semaphores);
         return -EINVAL;
     }
+
+    /*
+     * The request reached hardware: armed semaphores are now owned by the
+     * hardware flips and their fence callbacks; only the tracking records
+     * need to be dropped.
+     */
+    __nv_drm_free_armed_semaphores(&armed_semaphores);
 
 #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
     if (commit) {
@@ -849,6 +948,34 @@ int nv_drm_atomic_commit(struct drm_device *dev,
             nv_dev,
             "Failed to apply atomic modeset.  Error code: %d",
             ret);
+
+        /*
+         * The modeset never reached hardware, so no FLIP_OCCURRED events
+         * will be generated for the flip objects enqueued during this
+         * commit. Complete them now, as in the forced drain below, so
+         * clients are not left waiting on events that will never arrive.
+         */
+        for_each_old_crtc_in_state(state, crtc, crtc_state, i) {
+            struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+            struct nv_drm_crtc_state *nv_new_crtc_state =
+                to_nv_crtc_state(crtc->state);
+
+            if (nv_new_crtc_state->nv_flip != NULL) {
+                if (nv_new_crtc_state->nv_flip->event != NULL) {
+                    spin_lock(&dev->event_lock);
+                    nv_drm_crtc_send_vblank_event(crtc,
+                                                  nv_new_crtc_state->nv_flip->event);
+                    spin_unlock(&dev->event_lock);
+                }
+
+                nv_drm_free(nv_new_crtc_state->nv_flip);
+                nv_new_crtc_state->nv_flip = NULL;
+            }
+
+            while (!list_empty(&nv_crtc->flip_list)) {
+                __nv_drm_handle_flip_event(nv_crtc);
+            }
+        }
 
         goto done;
     }
