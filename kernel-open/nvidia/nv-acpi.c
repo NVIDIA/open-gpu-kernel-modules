@@ -132,7 +132,7 @@ static void nv_acpi_powersource_hotplug_event(acpi_handle handle, u32 event_type
      * This function will handle acpi events from the linux kernel, used
      * to detect notifications from Power Source device
      */
-    nv_acpi_t *pNvAcpiObject = data;
+    nvidia_stack_t *sp = NULL;
     u32 ac_plugged = 0;
 
     if (event_type == ACPI_POWER_SOURCE_CHANGE_EVENT || event_type == ACPI_POWER_SOURCE_BUS_CHANGE_EVENT)
@@ -140,17 +140,25 @@ static void nv_acpi_powersource_hotplug_event(acpi_handle handle, u32 event_type
         if (nv_acpi_get_powersource(&ac_plugged) != NV_OK)
             return;
 
-        rm_power_source_change_event(pNvAcpiObject->sp, !ac_plugged);
+        if (nv_kmem_cache_alloc_stack(&sp) != 0)
+            return;
+
+        rm_power_source_change_event(sp, !ac_plugged);
+        nv_kmem_cache_free_stack(sp);
     }
 }
 
 static void nv_acpi_nvpcf_event(acpi_handle handle, u32 event_type, void *data)
 {
-    nv_acpi_t *pNvAcpiObject = data;
+    nvidia_stack_t *sp = NULL;
 
     if (event_type == ACPI_NVPCF_EVENT_CHANGE)
     {
-        rm_acpi_nvpcf_notify(pNvAcpiObject->sp);
+        if (nv_kmem_cache_alloc_stack(&sp) != 0)
+            return;
+
+        rm_acpi_nvpcf_notify(sp);
+        nv_kmem_cache_free_stack(sp);
     }
     else
     {
@@ -169,18 +177,12 @@ static nv_acpi_t* nv_install_notifier(
     void               *notifier_data
 )
 {
-    nvidia_stack_t *sp = NULL;
     nv_acpi_t *pNvAcpiObject = NULL;
     NV_STATUS rmStatus = NV_ERR_GENERIC;
     acpi_status status = -1;
 
     if (!handle)
         return NULL;
-
-    if (nv_kmem_cache_alloc_stack(&sp) != 0)
-    {
-        return NULL;
-    }
 
     rmStatus = os_alloc_mem((void **) &pNvAcpiObject, sizeof(nv_acpi_t));
     if (rmStatus != NV_OK)
@@ -190,9 +192,12 @@ static nv_acpi_t* nv_install_notifier(
 
     // store a handle reference in our object
     pNvAcpiObject->handle = handle;
-    pNvAcpiObject->sp = sp;
     pNvAcpiObject->notifier_data = notifier_data;
 
+    /*
+     * Since Linux 6.8 notify handlers can run concurrently, so each handler
+     * call allocates its own RM stack instead of sharing one per object
+     */
     if (handle == psr_device_handle)
     {
         status = acpi_install_notify_handler(handle, ACPI_ALL_NOTIFY,
@@ -211,7 +216,6 @@ static nv_acpi_t* nv_install_notifier(
     }
 
 return_error:
-     nv_kmem_cache_free_stack(sp);
      if (pNvAcpiObject)
          os_free_mem((void *)pNvAcpiObject);
 
@@ -240,7 +244,6 @@ static void nv_uninstall_notifier(nv_acpi_t *pNvAcpiObject, acpi_notify_handler 
         }
         else
         {
-            nv_kmem_cache_free_stack(pNvAcpiObject->sp);
             os_free_mem((void *)pNvAcpiObject);
         }
     }
@@ -252,12 +255,17 @@ static void nv_acpi_notify_event(acpi_handle handle, u32 event_type, void *data)
 {
     nv_acpi_t  *pNvAcpiObject = data;
     nv_state_t *nvl = pNvAcpiObject->notifier_data;
+    nvidia_stack_t *sp = NULL;
+
+    if (nv_kmem_cache_alloc_stack(&sp) != 0)
+        return;
 
     /*
      * Function to handle device specific ACPI events such as display hotplug,
      * PRH and D-notifier events.
      */
-    rm_acpi_notify(pNvAcpiObject->sp, NV_STATE_PTR(nvl), event_type);
+    rm_acpi_notify(sp, NV_STATE_PTR(nvl), event_type);
+    nv_kmem_cache_free_stack(sp);
 }
 
 void nv_acpi_register_notifier(nv_linux_state_t *nvl)

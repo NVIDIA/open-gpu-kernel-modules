@@ -1190,7 +1190,6 @@ typedef struct coherent_link_info_s {
  */
 typedef struct
 {
-    nvidia_stack_t *sp;
     struct acpi_device *device;
     struct acpi_handle *handle;
     void *notifier_data;
