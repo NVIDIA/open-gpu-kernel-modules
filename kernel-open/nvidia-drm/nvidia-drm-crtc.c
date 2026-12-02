@@ -42,6 +42,8 @@
 #include "nvmisc.h"
 #include "nv_common_utils.h"
 
+#include <linux/timekeeping.h>
+
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_plane_helper.h>
 
@@ -3289,8 +3291,18 @@ static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
 
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
-    /* Store the timestamp passed from NvKms */
-    nv_crtc->last_vblank_time = param2;
+    if (param2 != 0) {
+        s64 mono_before, raw_now, mono_after, offset;
+
+        /* NVKMS correlates GPU time with MONOTONIC_RAW, not DRM's clock. */
+        mono_before = ktime_to_ns(ktime_get());
+        raw_now = ktime_to_ns(ktime_get_raw());
+        mono_after = ktime_to_ns(ktime_get());
+        offset = mono_before + (mono_after - mono_before) / 2 - raw_now;
+        nv_crtc->last_vblank_time = (s64)param2 + offset;
+    } else {
+        nv_crtc->last_vblank_time = 0;
+    }
 #endif
 
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
