@@ -7006,6 +7006,7 @@ void nvKmsResume(NvU32 gpuId)
 void nvKmsGpuLost(NvU32 gpuId)
 {
     NVDevEvoPtr pDevEvo;
+    struct NvKmsPerOpen *pOpen;
     NvU32 i;
 
     FOR_ALL_EVO_DEVS(pDevEvo) {
@@ -7017,6 +7018,14 @@ void nvKmsGpuLost(NvU32 gpuId)
                 /* Mark device as lost to prevent hardware access */
                 pDevEvo->gpuLost = TRUE;
 
+                /* Stop enqueueing events that would call back into KAPI. */
+                nvListForEachEntry(pOpen, &perOpenIoctlList, perOpenIoctlListEntry) {
+                    if (pOpen->clientType == NVKMS_CLIENT_KERNEL_SPACE &&
+                        DevEvoToOpenDev(pOpen, pDevEvo) != NULL) {
+                        pOpen->ioctl.eventInterestMask = 0;
+                    }
+                }
+
                 /* Cancel timers that might try to access hardware */
                 nvkms_free_timer(pDevEvo->consoleRestoreTimer);
                 pDevEvo->consoleRestoreTimer = NULL;
@@ -7027,7 +7036,10 @@ void nvKmsGpuLost(NvU32 gpuId)
                 nvkms_free_timer(pDevEvo->lowerDispBandwidthTimer);
                 pDevEvo->lowerDispBandwidthTimer = NULL;
 
-                return;
+                /* Drop the EVO GPU references while KAPI still holds its own. */
+                nvRmFreeDeviceEvo(pDevEvo);
+
+                break;
             }
         }
     }

@@ -1070,29 +1070,31 @@ static void nv_drm_dev_unload(struct drm_device *dev)
         /* Wake up any processes waiting on flip events */
         wake_up_all(&nv_dev->flip_event_wq);
 
-        cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
         mutex_lock(&nv_dev->lock);
-
         atomic_set(&nv_dev->enable_event_handling, false);
+        mutex_unlock(&nv_dev->lock);
+
+        cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
+        cancel_delayed_work_sync(&nv_dev->content_protection_event_work);
+        if (nv_drm_vblank_module_param && nv_dev->vblank_worker.q.q_kthread) {
+            nv_drm_workthread_shutdown(&nv_dev->vblank_worker);
+        }
+
+        mutex_lock(&nv_dev->lock);
         drm_kms_helper_poll_fini(dev);
-        drm_mode_config_cleanup(dev);
 
         pDevice = READ_ONCE(nv_dev->pDevice);
         WRITE_ONCE(nv_dev->pDevice, NULL);
 
         mutex_unlock(&nv_dev->lock);
 
-        /*
-         * Use freeDeviceForSurpriseRemoval instead of freeDevice.
-         * This skips KmsFreeDevice() and RmFreeDevice() which would try
-         * to access GPU hardware via ioctls/RM API calls and cause
-         * page faults since the GPU memory is unmapped.
-         * It only calls nvkms_close_gpu() to release the GPU reference
-         * count, allowing the eGPU to be re-initialized when reconnected.
-         */
+        /* Stop NVKMS callbacks and release its references to the lost GPU. */
         if (pDevice != NULL) {
             nvKms->freeDeviceForSurpriseRemoval(pDevice);
         }
+
+        /* NVKMS has stopped dispatching vblank callbacks into these CRTCs. */
+        drm_mode_config_cleanup(dev);
         return;
     }
 

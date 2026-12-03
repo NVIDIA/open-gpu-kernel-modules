@@ -4549,6 +4549,11 @@ void nvRmFreeDeviceEvo(NVDevEvoPtr pDevEvo)
 {
     NvU32 sd;
 
+    if (pDevEvo->gpuLost) {
+        CloseDevice(pDevEvo);
+        return;
+    }
+
     nvFreeNvPushDevice(pDevEvo);
 
     FreeGpuVASpace(pDevEvo);
@@ -5428,6 +5433,11 @@ static void RgVBlankDeferredWork(void *dataPtr, NvU32 dataU32)
     NvU32 apiHead;
     NvU64 vblankTimestamp;
     NVRgInterruptCallbackRec *pCallbackRec;
+
+    /* The DRM objects behind these callbacks are going away. */
+    if (pDispEvo->pDevEvo->gpuLost) {
+        return;
+    }
 
     if (notifiedRgSem != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX) {
         return;
