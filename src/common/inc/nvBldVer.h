@@ -36,25 +36,25 @@
 // and then checked back in. You cannot make changes to these sections without
 // corresponding changes to the buildmeister script
 #ifndef NV_BUILD_BRANCH
-    #define NV_BUILD_BRANCH             r621_44
+    #define NV_BUILD_BRANCH             VK621_20
 #endif
 #ifndef NV_PUBLIC_BRANCH
-    #define NV_PUBLIC_BRANCH             r621_44
+    #define NV_PUBLIC_BRANCH             VK621_20
 #endif
 
 #if defined(NV_LINUX) || defined(NV_BSD) || defined(NV_SUNOS)
-#define NV_BUILD_BRANCH_VERSION         "rel/gpu_drv/r620/r621_44-217"
-#define NV_BUILD_CHANGELIST_NUM         (39540525)
+#define NV_BUILD_BRANCH_VERSION         "rel/gpu_drv/r620/VK621_20-3"
+#define NV_BUILD_CHANGELIST_NUM         (39582508)
 #define NV_BUILD_TYPE                   "Official"
-#define NV_BUILD_NAME                   "rel/gpu_drv/r620/r621_44-217"
-#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39540525)
+#define NV_BUILD_NAME                   "rel/gpu_drv/r620/VK621_20-3"
+#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39582508)
 
 #else     /* Windows builds */
-#define NV_BUILD_BRANCH_VERSION         "r621_44-3"
-#define NV_BUILD_CHANGELIST_NUM         (39532996)
+#define NV_BUILD_BRANCH_VERSION         "VK621_20-164"
+#define NV_BUILD_CHANGELIST_NUM         (39582508)
 #define NV_BUILD_TYPE                   "Official"
-#define NV_BUILD_NAME                   "621.47"
-#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39532996)
+#define NV_BUILD_NAME                   "621.51"
+#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39582508)
 #define NV_BUILD_BRANCH_BASE_VERSION    R620
 #endif
 // End buildmeister python edited section

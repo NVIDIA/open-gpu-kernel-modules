@@ -1250,6 +1250,13 @@ static int nv_drm_get_dev_info_ioctl(struct drm_device *dev,
     params->supports_sync_fd = false;
     params->supports_semsurf = false;
 
+#if defined(NV_DRM_SYNCOBJ_FEATURES_PRESENT) && \
+    defined(NV_DRM_SYNCOBJ_EVENTFD_PRESENT)
+    params->supports_syncobj_eventfd = true;
+#else
+    params->supports_syncobj_eventfd = false;
+#endif
+
     /* Memory allocation and semaphore surfaces are only supported
      * if the modeset = 1 parameter is set */
     if (nv_dev->pDevice != NULL) {

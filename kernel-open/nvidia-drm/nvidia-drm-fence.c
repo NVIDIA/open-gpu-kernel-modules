@@ -1902,6 +1902,16 @@ int nv_drm_semsurf_export_to_syncobj_point_ioctl(struct drm_device *dev,
 
     if (IS_ERR(fence)) {
         ret = PTR_ERR(fence);
+        /*
+         * fence is an ERR_PTR here, not NULL, so it must not reach the
+         * shared dma_fence_put() below.
+         */
+        fence = NULL;
+#if defined(NV_DMA_FENCE_CHAIN_ALLOC_PRESENT)
+        dma_fence_chain_free(chain);
+#else
+        kfree(chain);
+#endif
         NV_DRM_DEV_LOG_ERR(
             nv_dev,
             "Failed to create fence for wait_value: %llu",

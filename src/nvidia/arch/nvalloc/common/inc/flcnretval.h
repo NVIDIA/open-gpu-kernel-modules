@@ -175,9 +175,28 @@ typedef NvU8 FLCN_STATUS;
 #define FLCN_ERR_VPR_SR_GAP_READ_PERM_MISMATCH                             (0x8BU)
 #define FLCN_ERR_VPR_SR_FRM_WRITE_PERM_MISMATCH                            (0x8CU)
 #define FLCN_ERR_VPR_SR_FRM_READ_PERM_MISMATCH                             (0x8DU)
+// Explicit aliases for the legacy direct-register read path.
+#define FLCN_ERR_VPR_SR_DIRECT_VPR_WRITE_PERM_MISMATCH                     FLCN_ERR_VPR_SR_VPR_WRITE_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_DIRECT_GAP_WRITE_PERM_MISMATCH                     FLCN_ERR_VPR_SR_GAP_WRITE_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_DIRECT_VPR_READ_PERM_MISMATCH                      FLCN_ERR_VPR_SR_VPR_READ_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_DIRECT_GAP_READ_PERM_MISMATCH                      FLCN_ERR_VPR_SR_GAP_READ_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_DIRECT_FRM_WRITE_PERM_MISMATCH                     FLCN_ERR_VPR_SR_FRM_WRITE_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_DIRECT_FRM_READ_PERM_MISMATCH                      FLCN_ERR_VPR_SR_FRM_READ_PERM_MISMATCH
+#define FLCN_ERR_VPR_SR_AID_PERM_READ_NULL_OUTPUT                          (0x8EU)
+#define FLCN_ERR_VPR_SR_AID_PERM_READ_INVALID_INDEX                        (0x8FU)
 #define FLCN_ERR_VPR_SR_VPR_ADDR_LOCKED_RESIZE                             (0x9BU)
 #define FLCN_ERR_VPR_SR_GAP_ADDR_LOCKED_RESIZE                             (0x9CU)
 #define FLCN_ERR_VPR_SR_VPR_ENABLE_CLEAR_RESIZE                            (0x9DU)
+#define FLCN_ERR_VPR_SR_AID_PERM_READ_VALID_TIMEOUT                        (0x9EU)
+#define FLCN_ERR_VPR_SR_AID_PERM_READ_INDEX_MISMATCH                       (0x9FU)
+// New-SSMPU active-table AID permission mismatches. Legacy direct-read
+// mismatches retain the existing 0x7E/0x7F/0x8A-0x8D status values.
+#define FLCN_ERR_VPR_SR_ACTIVE_VPR_WRITE_PERM_MISMATCH                     (0xE6U)
+#define FLCN_ERR_VPR_SR_ACTIVE_GAP_WRITE_PERM_MISMATCH                     (0xE7U)
+#define FLCN_ERR_VPR_SR_ACTIVE_VPR_READ_PERM_MISMATCH                      (0xE8U)
+#define FLCN_ERR_VPR_SR_ACTIVE_GAP_READ_PERM_MISMATCH                      (0xE9U)
+#define FLCN_ERR_VPR_SR_ACTIVE_FRM_WRITE_PERM_MISMATCH                     (0xEAU)
+#define FLCN_ERR_VPR_SR_ACTIVE_FRM_READ_PERM_MISMATCH                      (0xEBU)
 
 // Clocks Errors
 #define FLCN_ERR_CYCLE_DETECTED                                            (0x70U)

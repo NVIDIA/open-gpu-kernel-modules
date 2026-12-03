@@ -239,6 +239,8 @@ struct drm_nvidia_get_dev_info_params {
     uint32_t sector_layout;        /* OUT */
     uint32_t supports_sync_fd;     /* OUT */
     uint32_t supports_semsurf;     /* OUT */
+    /* Whether the DRM core supports the syncobj eventfd IOCTL */
+    uint32_t supports_syncobj_eventfd; /* OUT */
 };
 
 struct drm_nvidia_prime_fence_context_create_params {
