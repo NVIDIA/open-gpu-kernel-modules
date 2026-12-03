@@ -1272,6 +1272,16 @@ void nvkms_close_gpu(NvU32 gpuId, NvBool reset_aware)
     __rm_ops.free_stack(stack);
 }
 
+void nvkms_gpu_lost(NvU32 gpuId)
+{
+    down(&nvkms_lock);
+    nvKmsGpuLost(gpuId);
+    up(&nvkms_lock);
+
+    /* Event producers have been disabled. Queued callbacks may take nvkms_lock. */
+    nv_kthread_q_flush(&nvkms_kthread_q);
+}
+
 NvU32 nvkms_enumerate_gpus(nv_gpu_info_t *gpu_info)
 {
     return __rm_ops.enumerate_gpus(gpu_info);

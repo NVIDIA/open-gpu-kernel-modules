@@ -353,6 +353,9 @@ channelWaitForFinishPayload
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE);
     while (1)
     {
+        if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+            return NV_ERR_GPU_IS_LOST;
+
         if (READ_CHANNEL_PAYLOAD_SEMA(pChannel) >= targetPayload)
         {
             break;
@@ -405,6 +408,9 @@ channelWaitForFreeEntry
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE);
     do
     {
+        if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+            return NV_ERR_GPU_IS_LOST;
+
         getIndex = READ_CHANNEL_PB_SEMA(pChannel);
 
         NV_PRINTF(LEVEL_INFO, "Get Index: %x, PayloadIndex: %x\n", getIndex,

@@ -167,10 +167,12 @@ atomic_t num_probed_nv_devices = ATOMIC_INIT(0);
  *       are protected by nv_linux_devices_lock
  */
 nv_linux_state_t *nv_linux_devices;
+static nv_linux_state_t *nv_linux_removing_devices;
 static DECLARE_BITMAP(nv_linux_minor_bitmap, NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1);
 
 // Global state for the control device
 nv_linux_state_t nv_ctl_device = { { 0 } };
+static NvBool nv_ctl_device_allow_no_gpu;
 
 // cdev covering the region of regular (non-control) devices
 static struct cdev nv_linux_devices_cdev;
@@ -1075,6 +1077,7 @@ static int __init nvidia_init_module(void)
         goto drivers_exit;
     }
 
+    nv_ctl_device_allow_no_gpu = is_nvswitch_present;
     rc = nv_register_chrdev(NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE, 1,
             &nv_linux_control_device_cdev, "nvidiactl", &nvidia_fops);
     if (rc < 0)
@@ -1247,56 +1250,86 @@ static nv_linux_state_t *find_minor(NvU32 minor)
 }
 
 /*
- * Search the global list of nv devices for the one with the given gpu_id.
+ * Find a detached device that still has references under this key.
+ * The devices lock protects list membership. The counts can only decrease
+ * after detachment and must be rechecked under ldata_lock by the put path.
+ */
+static nv_linux_state_t *find_removing_gpu_locked(NvU32 gpu_id, const NvU8 *uuid)
+{
+    nv_linux_state_t *nvl;
+
+    for (nvl = nv_linux_removing_devices; nvl != NULL; nvl = nvl->next)
+    {
+        nv_state_t *nv = NV_STATE_PTR(nvl);
+
+        if (uuid != NULL)
+        {
+            const NvU8 *dev_uuid = nv_get_cached_uuid(nv);
+
+            if (READ_ONCE(nvl->gpu_uuid_refs) != 0 && dev_uuid != NULL &&
+                memcmp(dev_uuid, uuid, GPU_UUID_LEN) == 0)
+                return nvl;
+        }
+        else if (READ_ONCE(nvl->gpu_id_refs) != 0 && nv->gpu_id == gpu_id)
+        {
+            return nvl;
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * Puts must reach the old device while a reference to its ID or UUID remains.
+ * Other lookups of that key can resume when those references reach zero.
  * If found, nvl is returned with nvl->ldata_lock taken.
  */
-static nv_linux_state_t *find_gpu_id(NvU32 gpu_id)
+static nv_linux_state_t *find_gpu_by_key(NvU32 gpu_id, const NvU8 *uuid, NvBool for_put)
 {
     nv_linux_state_t *nvl;
 
     LOCK_NV_LINUX_DEVICES();
-    nvl = nv_linux_devices;
-    while (nvl != NULL)
+    nvl = find_removing_gpu_locked(gpu_id, uuid);
+    if (nvl != NULL)
     {
-        nv_state_t *nv = NV_STATE_PTR(nvl);
-        if (nv->gpu_id == gpu_id)
-        {
+        if (for_put)
             down(&nvl->ldata_lock);
-            break;
-        }
-        nvl = nvl->next;
+        else
+            nvl = NULL;
+        goto out;
     }
-
-    UNLOCK_NV_LINUX_DEVICES();
-    return nvl;
-}
-
-/*
- * Search the global list of nv devices for the one with the given UUID. Devices
- * with missing UUID information are ignored. If found, nvl is returned with
- * nvl->ldata_lock taken.
- */
-nv_linux_state_t *find_uuid(const NvU8 *uuid)
-{
-    nv_linux_state_t *nvl = NULL;
-    nv_state_t *nv;
-    const NvU8 *dev_uuid;
-
-    LOCK_NV_LINUX_DEVICES();
 
     for (nvl = nv_linux_devices; nvl; nvl = nvl->next)
     {
-        nv = NV_STATE_PTR(nvl);
+        nv_state_t *nv = NV_STATE_PTR(nvl);
+        const NvU8 *dev_uuid;
+
+        if (uuid == NULL && nv->gpu_id != gpu_id)
+            continue;
+
         down(&nvl->ldata_lock);
+        if (uuid == NULL)
+            break;
+
         dev_uuid = nv_get_cached_uuid(nv);
         if (dev_uuid && memcmp(dev_uuid, uuid, GPU_UUID_LEN) == 0)
-            goto out;
+            break;
         up(&nvl->ldata_lock);
     }
 
 out:
     UNLOCK_NV_LINUX_DEVICES();
     return nvl;
+}
+
+static nv_linux_state_t *find_gpu_id(NvU32 gpu_id)
+{
+    return find_gpu_by_key(gpu_id, NULL, NV_FALSE);
+}
+
+nv_linux_state_t *find_uuid(const NvU8 *uuid)
+{
+    return find_gpu_by_key(0, uuid, NV_FALSE);
 }
 
 /*
@@ -1324,6 +1357,9 @@ static nv_linux_state_t *find_uuid_candidate(const NvU8 *uuid)
     int has_missing = 0;
 
     LOCK_NV_LINUX_DEVICES();
+
+    if (find_removing_gpu_locked(0, uuid) != NULL)
+        goto out;
 
     /*
      * Take two passes through the list. The first pass just looks for the UUID.
@@ -2322,9 +2358,30 @@ static void nv_close_device(nv_state_t *nv, nvidia_stack_t *sp)
 
     if (atomic64_dec_and_test(&nvl->usage_count))
     {
-        if (!nvl->init_on_probe)
+        if (!nvl->init_on_probe && !nvl->pci_removal_pending && !nv->removed)
             nv_stop_device(nv, sp);
     }
+}
+
+/* Called under ldata_lock after the last reference to a removed device drops. */
+static void nv_free_removed_device(nv_linux_state_t *nvl, nvidia_stack_t *sp)
+{
+    nv_state_t *nv = NV_STATE_PTR(nvl);
+
+    if (nvl->pci_removal_pending)
+    {
+        /* Keep the list's lock order. No get can reach this device. */
+        up(&nvl->ldata_lock);
+        LOCK_NV_LINUX_DEVICES();
+        down(&nvl->ldata_lock);
+        nv_linux_untrack_gpu_removal_locked(nvl);
+        UNLOCK_NV_LINUX_DEVICES();
+    }
+
+    nv_lock_destroy_locks(sp, nv);
+    if (nvl->pci_removal_pending)
+        put_device(nvl->dev);
+    NV_KFREE(nvl, sizeof(nv_linux_state_t));
 }
 
 /*
@@ -2367,7 +2424,8 @@ nvidia_close_callback(
     down(&nvl->ldata_lock);
     nv_close_device(nv, sp);
 
-    bRemove = (!NV_IS_DEVICE_INACCESSIBLE(nv)) &&
+    bRemove = !nvl->pci_removal_pending &&
+              (!NV_IS_DEVICE_INACCESSIBLE(nv)) &&
               (atomic64_read(&nvl->usage_count) == 0) &&
               rm_get_device_remove_flag(sp, nv->gpu_id);
 
@@ -2389,8 +2447,7 @@ nvidia_close_callback(
      */
     if ((atomic64_read(&nvl->usage_count) == 0) && nv->removed)
     {
-        nv_lock_destroy_locks(sp, nv);
-        NV_KFREE(nvl, sizeof(nv_linux_state_t));
+        nv_free_removed_device(nvl, sp);
     }
     else
     {
@@ -2408,14 +2465,49 @@ nvidia_close_callback(
 static void nvidia_close_deferred(void *data)
 {
     nv_linux_file_private_t *nvlfp = data;
+    nv_linux_state_t *nvl = nvlfp->nvptr;
+    nv_state_t *nv = nvl ? NV_STATE_PTR(nvl) : NULL;
+    NvBool got_lock = NV_FALSE;
+    NvBool in_surprise_removal = NV_FALSE;
 
     nv_wait_open_complete(nvlfp);
 
-    down_read(&nv_system_pm_lock);
+    /*
+     * Check if we're in surprise removal before trying to acquire the lock.
+     * If the device is being removed (e.g., Thunderbolt unplug), we should
+     * not block on the PM lock as it may be held by the removal path.
+     */
+    if (nv != NULL)
+    {
+        in_surprise_removal = (nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL) != 0;
+    }
+
+    if (in_surprise_removal)
+    {
+        /*
+         * For surprise removal, try to acquire the lock but don't block.
+         * If we can't get it, proceed without it - cleanup will be minimal
+         * anyway since the hardware is gone.
+         */
+        got_lock = down_read_trylock(&nv_system_pm_lock);
+        if (!got_lock)
+        {
+            nv_printf(NV_DBG_INFO,
+                      "NVRM: Surprise removal - proceeding with close without PM lock\n");
+        }
+    }
+    else
+    {
+        down_read(&nv_system_pm_lock);
+        got_lock = NV_TRUE;
+    }
 
     nvidia_close_callback(nvlfp);
 
-    up_read(&nv_system_pm_lock);
+    if (got_lock)
+    {
+        up_read(&nv_system_pm_lock);
+    }
 }
 
 int
@@ -2426,6 +2518,9 @@ nvidia_close(
 {
     int rc;
     nv_linux_file_private_t *nvlfp = NV_GET_LINUX_FILE_PRIVATE(file);
+    nv_linux_state_t *nvl;
+    nv_state_t *nv;
+    NvBool in_surprise_removal = NV_FALSE;
 
     nv_printf(NV_DBG_INFO,
               "NVRM: nvidia_close on GPU with minor number %d\n",
@@ -2438,10 +2533,44 @@ nvidia_close(
 
     NV_SET_FILE_PRIVATE(file, NULL);
 
+    /*
+     * Check if the device is in surprise removal (e.g., Thunderbolt unplug).
+     * If so, we should not block waiting for the PM lock as it may be held
+     * by the removal path, causing a deadlock.
+     */
+    nvl = nvlfp->nvptr;
+    if (nvl != NULL)
+    {
+        nv = NV_STATE_PTR(nvl);
+        in_surprise_removal = (nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL) != 0;
+    }
+
     rc = nv_wait_open_complete_interruptible(nvlfp);
     if (rc == 0)
     {
-        rc = nv_down_read_interruptible(&nv_system_pm_lock);
+        if (in_surprise_removal)
+        {
+            /*
+             * For surprise removal, try to acquire the lock but don't block.
+             * If we can't get it, defer the close to a worker thread that
+             * will handle it properly.
+             */
+            if (down_read_trylock(&nv_system_pm_lock))
+            {
+                nvidia_close_callback(nvlfp);
+                up_read(&nv_system_pm_lock);
+                return 0;
+            }
+            /*
+             * Couldn't get the lock - fall through to defer the close.
+             * Set rc to indicate we need to defer.
+             */
+            rc = -EAGAIN;
+        }
+        else
+        {
+            rc = nv_down_read_interruptible(&nv_system_pm_lock);
+        }
     }
 
     if (rc == 0)
@@ -3319,8 +3448,25 @@ nvidia_ctl_open(
     nv_linux_state_t *nvl = &nv_ctl_device;
     nv_state_t *nv = NV_STATE_PTR(nvl);
     nv_linux_file_private_t *nvlfp = NV_GET_LINUX_FILE_PRIVATE(file);
+    nv_linux_state_t *gpu_nvl;
 
     nv_printf(NV_DBG_INFO, "NVRM: nvidia_ctl_open\n");
+
+    /* Serialize new control references with GPU removal and registration. */
+    LOCK_NV_LINUX_DEVICES();
+    for (gpu_nvl = nv_linux_devices; gpu_nvl != NULL; gpu_nvl = gpu_nvl->next)
+    {
+        nv_state_t *gpu_nv = NV_STATE_PTR(gpu_nvl);
+
+        if (!(READ_ONCE(gpu_nv->flags) & NV_FLAG_IN_SURPRISE_REMOVAL))
+            break;
+    }
+
+    if (gpu_nvl == NULL && !nv_ctl_device_allow_no_gpu)
+    {
+        UNLOCK_NV_LINUX_DEVICES();
+        return -ENODEV;
+    }
 
     down(&nvl->ldata_lock);
 
@@ -3334,6 +3480,7 @@ nvidia_ctl_open(
 
     atomic64_inc(&nvl->usage_count);
     up(&nvl->ldata_lock);
+    UNLOCK_NV_LINUX_DEVICES();
 
     return 0;
 }
@@ -5543,9 +5690,11 @@ int nvidia_dev_get(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
 
     rc = nv_open_device(NV_STATE_PTR(nvl), sp);
 
-    if (rc == 0 && !reset_aware)
+    if (rc == 0)
     {
-        WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_TRUE) != NV_OK);
+        WRITE_ONCE(nvl->gpu_id_refs, nvl->gpu_id_refs + 1);
+        if (!reset_aware)
+            WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_TRUE) != NV_OK);
     }
 
     up(&nvl->ldata_lock);
@@ -5557,23 +5706,34 @@ int nvidia_dev_get(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
  * kernel modules. This decrements the ref count of the device with
  * the given gpu_id, potentially tearing it down.
  */
-void nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
+static void nv_put_lookup_ref(nv_linux_state_t *nvl, nvidia_stack_t *sp,
+                              NvBool reset_aware, unsigned int *refs)
 {
-    nv_linux_state_t *nvl;
+    nv_state_t *nv = NV_STATE_PTR(nvl);
 
-    /* Takes nvl->ldata_lock */
-    nvl = find_gpu_id(gpu_id);
-    if (!nvl)
-        return;
-
-    nv_close_device(NV_STATE_PTR(nvl), sp);
-
-    if (!reset_aware)
+    if (WARN_ON(*refs == 0))
     {
-        WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_FALSE) != NV_OK);
+        up(&nvl->ldata_lock);
+        return;
     }
 
-    up(&nvl->ldata_lock);
+    WRITE_ONCE(*refs, *refs - 1);
+    nv_close_device(nv, sp);
+    if (!reset_aware && !nv->removed)
+        WARN_ON(rm_set_external_kernel_client_count(sp, nv, NV_FALSE) != NV_OK);
+
+    if (nv->removed && atomic64_read(&nvl->usage_count) == 0)
+        nv_free_removed_device(nvl, sp);
+    else
+        up(&nvl->ldata_lock);
+}
+
+void nvidia_dev_put(NvU32 gpu_id, nvidia_stack_t *sp, NvBool reset_aware)
+{
+    nv_linux_state_t *nvl = find_gpu_by_key(gpu_id, NULL, NV_TRUE);
+
+    if (nvl != NULL)
+        nv_put_lookup_ref(nvl, sp, reset_aware, &nvl->gpu_id_refs);
 }
 
 /*
@@ -5620,6 +5780,7 @@ int nvidia_dev_get_uuid(const NvU8 *uuid, nvidia_stack_t *sp)
     if (nvl)
     {
         rc = 0;
+        WRITE_ONCE(nvl->gpu_uuid_refs, nvl->gpu_uuid_refs + 1);
         WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_TRUE) != NV_OK);
     }
     else
@@ -5641,15 +5802,11 @@ void nvidia_dev_put_uuid(const NvU8 *uuid, nvidia_stack_t *sp)
     /* Callers must already have called nvidia_dev_get_uuid() */
 
     /* Takes nvl->ldata_lock */
-    nvl = find_uuid(uuid);
+    nvl = find_gpu_by_key(0, uuid, NV_TRUE);
     if (!nvl)
         return;
 
-    nv_close_device(NV_STATE_PTR(nvl), sp);
-
-    WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_FALSE) != NV_OK);
-
-    up(&nvl->ldata_lock);
+    nv_put_lookup_ref(nvl, sp, NV_FALSE, &nvl->gpu_uuid_refs);
 }
 
 int nvidia_dev_block_gc6(const NvU8 *uuid, nvidia_stack_t *sp)
@@ -5853,6 +6010,27 @@ void nv_linux_remove_device_locked(nv_linux_state_t *nvl)
         for (tnvl = nv_linux_devices; tnvl->next != nvl;  tnvl = tnvl->next);
         tnvl->next = nvl->next;
     }
+}
+
+/* Called after removal from nv_linux_devices, with both device locks held. */
+void nv_linux_track_gpu_removal_locked(nv_linux_state_t *nvl)
+{
+    nvl->pci_removal_pending = NV_TRUE;
+    get_device(nvl->dev);
+    nvl->next = nv_linux_removing_devices;
+    nv_linux_removing_devices = nvl;
+}
+
+/* Called with the devices lock held and no remaining usage references. */
+void nv_linux_untrack_gpu_removal_locked(nv_linux_state_t *nvl)
+{
+    nv_linux_state_t **link;
+
+    for (link = &nv_linux_removing_devices; *link != nvl; link = &(*link)->next)
+        ;
+
+    *link = nvl->next;
+    nvl->next = NULL;
 }
 
 int nv_linux_init_open_q(nv_linux_state_t *nvl)

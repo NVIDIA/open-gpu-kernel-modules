@@ -2587,6 +2587,11 @@ NVDpyIdList nvRmGetConnectedDpys(const NVDispEvoRec *pDispEvo,
     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
     NvU32 ret;
 
+    /* Skip hardware access if GPU has been lost (e.g., Thunderbolt unplug) */
+    if (pDevEvo->gpuLost) {
+        return nvEmptyDpyIdList();
+    }
+
     if (pDevEvo->displaylessHw) {
         return DisplaylessRmGetConnectedDpys(pDispEvo, dpyIdList);
     }
@@ -3586,6 +3591,15 @@ NvBool nvRMSyncEvoChannel(
 {
     NvBool ret = TRUE;
 
+    /*
+     * Skip channel sync if the GPU has been lost (e.g., Thunderbolt eGPU
+     * surprise removal). The DMA control registers are invalid and would
+     * cause a crash.
+     */
+    if (pDevEvo->gpuLost) {
+        return FALSE;
+    }
+
     if (pChannel) {
         NvU32 sd;
 
@@ -4535,6 +4549,11 @@ void nvRmFreeDeviceEvo(NVDevEvoPtr pDevEvo)
 {
     NvU32 sd;
 
+    if (pDevEvo->gpuLost) {
+        CloseDevice(pDevEvo);
+        return;
+    }
+
     nvFreeNvPushDevice(pDevEvo);
 
     FreeGpuVASpace(pDevEvo);
@@ -5414,6 +5433,11 @@ static void RgVBlankDeferredWork(void *dataPtr, NvU32 dataU32)
     NvU32 apiHead;
     NvU64 vblankTimestamp;
     NVRgInterruptCallbackRec *pCallbackRec;
+
+    /* The DRM objects behind these callbacks are going away. */
+    if (pDispEvo->pDevEvo->gpuLost) {
+        return;
+    }
 
     if (notifiedRgSem != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX) {
         return;

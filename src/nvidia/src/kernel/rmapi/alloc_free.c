@@ -31,6 +31,7 @@
 #include "resource_desc.h"
 #include "gpu/disp/disp_objs.h"
 #include "gpu/disp/disp_channel.h"
+#include "gpu/gpu.h"
 #include "nvsecurityinfo.h"
 #include "virtualization/hypervisor/hypervisor.h"
 #include "gpu_mgr/gpu_mgr.h"
@@ -815,6 +816,12 @@ serverAllocResourceUnderLock
             SLI_LOOP_START(SLI_LOOP_FLAGS_BC_ONLY |
                            SLI_LOOP_FLAGS_IGNORE_REENTRANCY)
             {
+                if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+                {
+                    status = NV_ERR_GPU_IS_LOST;
+                    SLI_LOOP_GOTO(done);
+                }
+
                 if (pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_FATAL_ERROR))
                 {
                     KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);

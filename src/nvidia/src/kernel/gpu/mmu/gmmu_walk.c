@@ -660,6 +660,9 @@ _gmmuWalkCBUpdatePde
     const GMMU_FMT_PDE_MULTI  *pPdeMulti     = pFmt->pPdeMulti;
     NvU32                      transferFlags = TRANSFER_FLAGS_NONE;
 
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_TRUE;
+
     // FABRIC_VASPACE object of pGpu.
     FABRIC_VASPACE *pFabricVAS = (pGpu->pFabricVAS != NULL) ? (dynamicCast(pGpu->pFabricVAS, FABRIC_VASPACE)) : NULL;
 
@@ -803,6 +806,13 @@ _gmmuWalkCBFillEntries
     NvU8              *pEntries;
     NvU32              transferFlags = TRANSFER_FLAGS_SHADOW_ALLOC;
 
+    // The walker must still release entries and page tables in software.
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+    {
+        *pProgress = entryIndexHi - entryIndexLo + 1;
+        return;
+    }
+
     pMemDesc[GMMU_USER_PAGE_DIR_INDEX] = (MEMORY_DESCRIPTOR*)pLevelMem;
 
     // FABRIC_VASPACE object of pGpu.
@@ -839,6 +849,11 @@ _gmmuWalkCBFillEntries
         //
         pEntries = memmgrMemBeginTransfer(pMemoryManager, &dest, sizeOfEntries,
                                           transferFlags);
+        if (pEntries == NULL && gpuIsExternalGpuSurpriseRemoval(pGpu))
+        {
+            *pProgress = entryIndexHi - entryIndexLo + 1;
+            return;
+        }
         NV_ASSERT_OR_RETURN_VOID(pEntries != NULL);
 
 #if NV_PRINTF_STRINGS_ALLOWED

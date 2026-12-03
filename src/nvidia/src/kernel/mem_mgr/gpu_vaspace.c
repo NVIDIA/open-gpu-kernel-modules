@@ -1128,6 +1128,9 @@ gvaspaceAlloc_IMPL
     NvU64       origRangeLo = pHeap->rangeLo;
     NvU64       origRangeHi = pHeap->rangeHi;
 
+    if (pGpu != NULL && gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_ERR_GPU_IS_LOST;
+
     if (pGVAS->bIsExternallyOwned)
     {
         NV_PRINTF(LEVEL_ERROR,
@@ -1780,6 +1783,9 @@ gvaspaceMap_IMPL
     NvU64             pageSize  = mmuFmtLevelPageSize(pTarget->pLevelFmt);
     MMU_WALK_USER_CTX userCtx   = {0};
 
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_ERR_GPU_IS_LOST;
+
     // Check VA alignment.
     NV_ASSERT_OR_RETURN(0 == (vaLo       & (pageSize - 1)), NV_ERR_INVALID_ARGUMENT);
     NV_ASSERT_OR_RETURN(0 == ((vaHi + 1) & (pageSize - 1)), NV_ERR_INVALID_ARGUMENT);
@@ -1813,6 +1819,13 @@ gvaspaceMap_IMPL
     status = mmuWalkMap(userCtx.pGpuState->pWalk, vaLo, vaHi, pTarget);
     gvaspaceWalkUserCtxRelease(pGVAS, &userCtx);
     NV_ASSERT_OR_GOTO(NV_OK == status, catch);
+
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+    {
+        if (!flags.bRemap)
+            gvaspaceUnmap(pGVAS, pGpu, vaLo, vaHi);
+        return NV_ERR_GPU_IS_LOST;
+    }
 
 catch:
     if (NV_OK != status && (!flags.bRemap))
@@ -1873,6 +1886,10 @@ gvaspaceInvalidateTlb_IMPL
 
     NV_ASSERT_OR_RETURN(pVAS->pGpu == pGpu, NV_ERR_INVALID_ARGUMENT);
 
+    // An unplugged GPU no longer uses this address space.
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_OK;
+
     GVAS_GPU_STATE    *pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
     MEMORY_DESCRIPTOR *pRootMem  = NULL;
     NvU32              rootSize  = 0;
@@ -1899,11 +1916,14 @@ gvaspaceInvalidateTlb_IMPL
     if (pRootMem != NULL)
     {
         KernelGmmu *pKernelGmmu = GPU_GET_KERNEL_GMMU(pGpu);
-        return kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, pRootMem,
-                                      pGVAS->flags,
-                                      update_type, gfid,
-                                      invalidation_scope,
-                                      NV_FALSE);
+        NV_STATUS status = kgmmuInvalidateTlb_HAL(pGpu, pKernelGmmu, pRootMem,
+                                                 pGVAS->flags, update_type, gfid,
+                                                 invalidation_scope, NV_FALSE);
+
+        if (status == NV_ERR_GPU_IS_LOST && gpuIsExternalGpuSurpriseRemoval(pGpu))
+            return NV_OK;
+
+        return status;
     }
 
     return NV_OK;

@@ -5529,6 +5529,17 @@ gpuSetDisconnectedProperties_IMPL
     OBJGPU *pGpu
 )
 {
+    //
+    // Log GPU disconnection once. This is expected during Thunderbolt eGPU
+    // hot-unplug but should be noted for debugging purposes.
+    //
+    if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+    {
+        NV_PRINTF(LEVEL_NOTICE,
+                  "GPU 0x%x marked as disconnected/lost\n",
+                  pGpu->gpuInstance);
+    }
+
     pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_LOST, NV_TRUE);
     pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED, NV_FALSE);
     pGpu->setProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH, NV_FALSE);
@@ -8055,6 +8066,10 @@ gpuSendGmcRpc_KERNEL
 {
     NvU32 unused;
     NV_ASSERT_OR_RETURN(rmGpuGroupLockIsOwner(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE, &unused), NV_ERR_INVALID_STATE);
+
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_ERR_GPU_IS_LOST;
+
     NvBool bSync = !(pCtx->flags & GMCAPI_FLAGS_FIRE_AND_FORGET);
 
     OBJRPC *pRpc = gpuGetRpc(pGpu);
@@ -8090,7 +8105,10 @@ gpuSendGmcRpc_KERNEL
         NV_ASSERT_OR_RETURN(pKernelGsp != NULL, NV_ERR_GMCAPI_INTERNAL_RM_ERROR);
 
         const NvU32 fullRpcSize = (NvU32)(pCtx->inParamSize + sizeof(*pRpcHdr));
-        NV_ASSERT_OK_OR_RETURN(kgspSendRpc(pGpu, pKernelGsp, NVDM_TYPE_GMCAPI, fullRpcSize, bSync));
+        NV_STATUS status = kgspSendRpc(pGpu, pKernelGsp, NVDM_TYPE_GMCAPI, fullRpcSize, bSync);
+        if (status == NV_ERR_GPU_IS_LOST && gpuIsExternalGpuSurpriseRemoval(pGpu))
+            return status;
+        NV_ASSERT_OK_OR_RETURN(status);
     }
     else if (IS_DCE_CLIENT(pGpu))
     {
