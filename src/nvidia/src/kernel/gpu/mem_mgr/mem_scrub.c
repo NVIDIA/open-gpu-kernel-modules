@@ -275,7 +275,7 @@ scrubberDestruct
         RMTIMEOUT     timeout;
         gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
-        while (_isScrubWorkPending(pScrubber))
+        while (!gpuIsExternalGpuSurpriseRemoval(pGpu) && _isScrubWorkPending(pScrubber))
         {
            // just wait till it finishes
            // Since the default RM Timeout is violated by this, added this for FMODEL
@@ -292,12 +292,13 @@ scrubberDestruct
         }
     }
 
-    // check for the completed scrub work items
-    NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status, _scrubCheckLocked(pScrubber, &pPmaScrubList, &count));
-
-    // Make sure all scrubbed pages are returned to PMA
-    if (count > 0)
-        pmaClearScrubbedPages(pPma, pPmaScrubList, count);
+    if (!gpuIsExternalGpuSurpriseRemoval(pGpu))
+    {
+        // Make sure all scrubbed pages are returned to PMA.
+        NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status, _scrubCheckLocked(pScrubber, &pPmaScrubList, &count));
+        if (count > 0)
+            pmaClearScrubbedPages(pPma, pPmaScrubList, count);
+    }
 
     portMemFree(pPmaScrubList);
 
@@ -398,7 +399,8 @@ scrubCheck
  * @param[out] ppList     SCRUB_NODE double pointer to hand off the list
  * @param[out] pSize      NvU64 pointer to store the size
  *
- * @returns NV_OK on success, NV_ERR_GENERIC on HW Failure
+ * @returns NV_OK on success, NV_ERR_GENERIC on HW failure,
+ *          NV_ERR_GPU_IS_LOST after external GPU disconnect
  */
 NV_STATUS
 scrubSubmitPages
@@ -426,7 +428,13 @@ scrubSubmitPages
 
     portSyncMutexAcquire(pScrubber->pScrubberMutex);
     *pSize  = 0;
-    *ppList = pScrubList;
+    *ppList = NULL;
+
+    if (gpuIsExternalGpuSurpriseRemoval(pScrubber->pGpu))
+    {
+        status = NV_ERR_GPU_IS_LOST;
+        goto cleanup;
+    }
 
     NV_CHECK_OR_GOTO(LEVEL_INFO, pageCount > 0, cleanup);
 
@@ -455,7 +463,8 @@ scrubSubmitPages
             goto cleanup;
         }
 
-        while (freeEntriesInList < scrubListSize)
+        while (freeEntriesInList < scrubListSize &&
+               !gpuIsExternalGpuSurpriseRemoval(pScrubber->pGpu))
         {
             if (scrubListSize > MAX_SCRUB_ITEMS)
             {
@@ -479,26 +488,36 @@ scrubSubmitPages
             totalSubmitted    += numFinished;
             freeEntriesInList  = _scrubGetFreeEntries(pScrubber);
         }
-
-        *ppList = pScrubListCopy;
-        *pSize  = curPagesSaved;
     }
     else
     {
         totalSubmitted = _scrubCheckAndSubmit(pScrubber, scrubListSize,
                                               pScrubList, NULL, 0, flags);
-        *ppList = NULL;
-        *pSize  = 0;
     }
+
+    if (gpuIsExternalGpuSurpriseRemoval(pScrubber->pGpu))
+    {
+        status = NV_ERR_GPU_IS_LOST;
+        goto cleanup;
+    }
+
+    *ppList = pScrubListCopy;
+    *pSize  = curPagesSaved;
+    pScrubListCopy = NULL;
 
 cleanup:
     portSyncMutexRelease(pScrubber->pScrubberMutex);
+
+    portMemFree(pScrubListCopy);
 
     if (pScrubList != NULL)
     {
         portMemFree(pScrubList);
         pScrubList = NULL;
     }
+
+    if (status == NV_ERR_GPU_IS_LOST)
+        return status;
 
     NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status);
 
@@ -738,15 +757,17 @@ _scrubCheckAndSubmit
         goto exit;
     }
 
-    NV_CHECK_OK_OR_GOTO(status,
-                        LEVEL_ERROR,
-                        _scrubWaitAndSave(pScrubber,
-                                          pScrubListCopy,
-                                          pagesToScrubCheck),
-                        exit);
+    status = _scrubWaitAndSave(pScrubber, pScrubListCopy, pagesToScrubCheck);
+    if (status == NV_ERR_GPU_IS_LOST)
+        return 0;
+
+    NV_CHECK_OK_OR_GOTO(status, LEVEL_ERROR, status, exit);
 
     for (iter = 0; iter < pageCount; iter++)
     {
+        if (gpuIsExternalGpuSurpriseRemoval(pScrubber->pGpu))
+            break;
+
         newId    = pScrubber->lastSubmittedWorkId + 1;
 
         NV_PRINTF(LEVEL_INFO,
@@ -872,7 +893,8 @@ _scrubWaitAndSave
 
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
-    while (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
+    while (!gpuIsExternalGpuSurpriseRemoval(pGpu) &&
+           _scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
     {
         _serviceInterrupts(pScrubber);
 
@@ -893,6 +915,9 @@ _scrubWaitAndSave
             }
         }
     }
+
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NV_ERR_GPU_IS_LOST;
 
     _scrubCopyListItems(pScrubber, pList, itemsToSave);
 

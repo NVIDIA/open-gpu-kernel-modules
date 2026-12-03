@@ -495,7 +495,13 @@ ceutilsDestruct_IMPL
     pRmApi->Free(pRmApi, pChannel->hClient, pChannel->hClient);
     portMemFree(pChannel);
 
-    // only destroy the callbacks infra once the event is destroyed
+    // Free any callbacks left by the disconnected GPU after destroying the event.
+    CeUtilsCallback *pCallbackEntry;
+    while ((pCallbackEntry = listHead(&pCeUtils->completionCallbacks)) != NULL)
+    {
+        listRemove(&pCeUtils->completionCallbacks, pCallbackEntry);
+        portMemFree(pCallbackEntry);
+    }
     listDestroy(&pCeUtils->completionCallbacks);
     portSyncSpinlockDestroy(pCeUtils->pCallbackLock);
 }
@@ -929,6 +935,9 @@ ceutilsUpdateProgress_IMPL
 
     NvU32 hwCurrentCompletedPayload = 0;
     NvU64 swLastCompletedPayload = pCeUtils->lastCompletedPayload;
+
+    if (gpuIsExternalGpuSurpriseRemoval(pCeUtils->pGpu))
+        return swLastCompletedPayload;
 
     //
     // CeUtils uses 64 bit index to track the work submitted. But HW supports
