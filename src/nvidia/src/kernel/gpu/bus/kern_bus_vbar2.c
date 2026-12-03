@@ -487,7 +487,8 @@ _freeRmApertureMap_VBAR2
 
     listRemove(&pKernelBus->virtualBar2[GPU_GFID_PF].cachedMapList, pMap);
 
-    if (pKernelBus->virtualBar2[GPU_GFID_PF].pCpuMapping)
+    if (pKernelBus->virtualBar2[GPU_GFID_PF].pCpuMapping &&
+        !gpuIsExternalGpuSurpriseRemoval(pGpu))
     {
         pBlockFree = pVASpaceHeap->eheapGetBlock(pVASpaceHeap, pMap->vAddr, NV_FALSE);
 
@@ -541,6 +542,9 @@ kbusMapBar2ApertureCached_VBAR2
     NvU64                  allocSize    = 0;
     NvBool                 bEvictNeeded = NV_FALSE;
     VirtualBar2MapListIter it;
+
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return NULL;
 
     NV_ASSERT(pMemDesc->pGpu == pGpu);
 
