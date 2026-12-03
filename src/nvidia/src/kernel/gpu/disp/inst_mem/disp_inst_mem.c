@@ -552,6 +552,9 @@ _instmemClearHashEntry
     pInstMem->pHashTable[htEntry].pContextDma = NULL;
     pInstMem->pHashTable[htEntry].pDispChannel = NULL;
 
+    if (gpuIsExternalGpuSurpriseRemoval(pGpu))
+        return;
+
     //
     // If we found the entry, clear the inst mem copy of the entry
     // Start with offset of base of inst mem
