@@ -1712,6 +1712,9 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
 
     nv_linux_remove_device_locked(nvl);
 
+    if (nv->is_external_gpu && atomic64_read(&nvl->usage_count) != 0)
+        nv_linux_track_gpu_removal_locked(nvl);
+
     rm_notify_gpu_removal(sp, nv);
 
     /*
@@ -1820,6 +1823,9 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
     nv_linux_remove_minor_locked(nvl);
     nv->removed = NV_TRUE;
 
+    if (nvl->pci_removal_pending && atomic64_read(&nvl->usage_count) == 0)
+        nv_linux_untrack_gpu_removal_locked(nvl);
+
     UNLOCK_NV_LINUX_DEVICES();
 
     pm_vt_switch_unregister(&pci_dev->dev);
@@ -1868,6 +1874,8 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
     if (atomic64_read(&nvl->usage_count) == 0)
     {
         NV_PCI_DISABLE_DEVICE(pci_dev);
+        if (nvl->pci_removal_pending)
+            put_device(nvl->dev);
         NV_KFREE(nvl, sizeof(nv_linux_state_t));
     }
     else

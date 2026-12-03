@@ -5118,6 +5118,12 @@ NV_STATUS NV_API_CALL rm_set_external_kernel_client_count(
             rmStatus = gpuSetExternalKernelClientCount(pGpu, bIncr);
             rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
         }
+        else if (!bIncr && rmStatus == NV_ERR_INVALID_DEVICE && pNv->is_external_gpu &&
+                 (pNv->flags & NV_FLAG_IN_SURPRISE_REMOVAL))
+        {
+            // The detached GPU has no reset accounting. Linux still drops its reference.
+            rmStatus = NV_OK;
+        }
     }
 
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);

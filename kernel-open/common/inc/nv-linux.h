@@ -1267,6 +1267,11 @@ typedef struct nv_linux_state_s {
     NvU32 minor_num;
     struct nv_linux_state_s *next;
 
+    /* Lookup-based references, protected by ldata_lock. */
+    unsigned int gpu_id_refs;
+    unsigned int gpu_uuid_refs;
+    NvBool pci_removal_pending;
+
     /* DRM private information */
     struct drm_device *drm;
 
