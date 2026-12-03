@@ -41,6 +41,7 @@ enum nvKmsNotifierStatus {
 struct nvKmsParsedNotifier {
     NvU64 timeStamp;
     NvBool timeStampValid;
+    NvBool tearing;
     enum nvKmsNotifierStatus status;
     NvU8 presentCount;
 };

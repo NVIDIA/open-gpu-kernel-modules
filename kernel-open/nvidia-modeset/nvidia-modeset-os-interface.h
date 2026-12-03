@@ -279,6 +279,13 @@ nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *proc,
                                struct nvkms_ref_ptr *ref_ptr,
                                NvU32 dataU32, NvU64 usec);
 
+typedef void nvkms_rg_work_proc_t(void *data, NvU32 head, NvU32 generation,
+                                  NvU32 raster,
+                                  NvU64 gpuTimeNs);
+void nvkms_queue_rg_work(nvkms_rg_work_proc_t *proc, struct nvkms_ref_ptr *ref,
+                         NvU32 head, NvU32 generation, NvU32 raster,
+                         NvU64 gpuTimeNs);
+
 /*!
  * Free the nvkms_timer_t object.  If the callback function has not
  * yet been called, freeing the nvkms_timer_handle_t will guarantee

@@ -822,7 +822,9 @@ enum NvKmsDpyAttributeRequestedColorFormatValue {
 };
 
 typedef void (*NVRgInterruptCallbackProc)(NvU64 clientData,
-                                          NvU64 timestamp);
+                                          NvU64 timestamp,
+                                          NvU64 gpuTimeNs,
+                                          NvU32 rasterCount);
 
 /*! hdcp topology struct defined in drivers/unix/common/inc/nv_hdcp_topology.h */
 #define NVKMS_HDCP_TOPOLOGY_SIZE (1296)

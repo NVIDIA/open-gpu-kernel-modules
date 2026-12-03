@@ -4470,10 +4470,11 @@ struct NvKmsFramebufferConsoleDisabledParams {
  * Register a callback to be invoked on every vblank interrupt for the
  * specified head.
  *
- * The callback receives two parameters:
+ * The callback receives:
  * - clientData: The 'param' value provided during registration
- * - timestamp: Hardware timestamp in CPU time domain (nanoseconds), adjusted
- *              to point to the first active/visible scan line
+ * - timestamp: CPU RAW time in nanoseconds for the first active scan line
+ * - gpuTimeNs: The same sample in GPU clock nanoseconds
+ * - rasterCount: the 16-bit RG frame counter plus one, or zero if unknown
  *
  * If the timestamp cannot be determined, a value of 0 is passed to the callback.
  *

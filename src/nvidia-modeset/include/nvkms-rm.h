@@ -47,7 +47,7 @@ void nvGetContentProtectionTopology(NVConnectorEvoPtr pConnectorEvo,
 
 NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
                             NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
-                            struct nvkms_ref_ptr *ref_ptr,
+                            void *arg,
                             NvU32 parentHandle,
                             NvU32 eventHandle,
                             Callback5ArgVoidReturn func,
@@ -136,6 +136,7 @@ void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
 
 NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
 void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+void nvRmSetRgCapture(NVDispEvoPtr pDispEvo, NvU32 head, NvBool enable);
 
 void nvRmMuxInit(NVDevEvoPtr pDevEvo);
 NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state);

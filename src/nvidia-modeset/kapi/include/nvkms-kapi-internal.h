@@ -153,6 +153,9 @@ struct NvKmsKapiDevice {
         NvU32 currFlipNotifierIndex;
     } layerState[NVKMS_KAPI_MAX_HEADS][NVKMS_MAX_LAYERS_PER_HEAD];
 
+    NvBool trackFlipTimestamps;
+    NvBool notifierTimingClosed; /* Protected by pSema. */
+    NvBool primaryLatchPending[NVKMS_KAPI_MAX_HEADS];
     void *privateData;
 
     void (*eventCallback)(const struct NvKmsKapiEvent *event);

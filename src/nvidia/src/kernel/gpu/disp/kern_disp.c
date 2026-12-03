@@ -1081,9 +1081,16 @@ kdispNotifyEvent_IMPL
         }
 
         // ping events bound to subdevice associated with pGpu
-        osEventNotification(pGpu, pEventNotifications,
-                            (notifyIndex | OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV),
-                            pNotifyParams, notifyParamsSize);
+        if (info32 != 0) {
+            osEventNotificationWithInfo(pGpu, pEventNotifications,
+                notifyIndex | OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV |
+                    OS_EVENT_NOTIFICATION_INDEX_KERNEL_INFO32,
+                info32, 0, pNotifyParams, notifyParamsSize);
+        } else {
+            osEventNotification(pGpu, pEventNotifications,
+                notifyIndex | OS_EVENT_NOTIFICATION_INDEX_MATCH_SUBDEV,
+                pNotifyParams, notifyParamsSize);
+        }
 
         // reset if single shot notify action
         if (pNotifyActions[notifyIndex] == singleCmd)

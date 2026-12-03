@@ -38,10 +38,18 @@
 #endif
 
 #include <drm/drm_crtc.h>
+#include <linux/workqueue.h>
 
 #include "nvtypes.h"
 #include "nvkms-kapi.h"
 #include "nv_drm_common_ioctl.h"
+
+struct nv_drm_scanout_sample {
+    u64 gpu_time;
+    u64 seq;
+    ktime_t time;
+    u32 raster_count;
+};
 
 struct nv_drm_crtc {
     NvU32 head;
@@ -50,6 +58,7 @@ struct nv_drm_crtc {
     /* Last vblank timestamp stored when callback occurs (nanoseconds) */
     NvU64 last_vblank_time;
 #endif
+    NvU64 last_rg_gpu_time;
 
     /* True if a real vblank interrupt has fired since vblank was enabled.
      *
@@ -60,6 +69,15 @@ struct nv_drm_crtc {
      * timestamp is stale.
      */
     bool vblank_intr_fired;
+
+    /* Hardware-complete flip waiting for scanout feedback; event_lock. */
+    struct nv_drm_flip *held_flip;
+    struct delayed_work flip_vblank_timeout;
+    u64 held_vblank_seq;
+    unsigned long held_vblank_deadline;
+    bool flip_vblank_stopped;
+    struct nv_drm_scanout_sample scanout[4];
+    unsigned int next_scanout;
 
     /**
      * @flip_list:
@@ -121,6 +139,10 @@ struct nv_drm_flip {
      * update.
      */
     uint32_t pending_events;
+    ktime_t submitted_at;
+    s64 half_frame_ns;
+    u64 latch_gpu_time;
+    bool vblank_ref;
 
     /**
      * @list_entry:
@@ -171,6 +193,8 @@ struct nv_drm_crtc_state {
      * nv_drm_atomic_crtc_destroy_state().
      */
     struct nv_drm_flip *nv_flip;
+    bool primary_request_checked;
+    bool primary_requested;
 
     enum nv_drm_transfer_function regamma_tf;
     struct drm_property_blob *regamma_lut;
@@ -337,9 +361,20 @@ struct nv_drm_crtc *nv_drm_crtc_lookup(struct nv_drm_device *nv_dev, NvU32 head)
  * nv_drm_crtc_enqueue_flip - Enqueue nv_drm_flip object to flip_list of crtc.
  */
 static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
-                                            struct nv_drm_flip *nv_flip)
+                                            struct nv_drm_flip *nv_flip,
+                                            bool track_timing)
 {
     spin_lock(&nv_crtc->flip_list_lock);
+    if (track_timing && !list_empty(&nv_crtc->flip_list)) {
+        struct nv_drm_flip *pending;
+
+        /* A later programming operation can replace the layer's notifier slot. */
+        list_for_each_entry(pending, &nv_crtc->flip_list, list_entry) {
+            pending->submitted_at = 0;
+            pending->latch_gpu_time = 0;
+        }
+        nv_flip->submitted_at = 0;
+    }
     list_add(&nv_flip->list_entry, &nv_crtc->flip_list);
     spin_unlock(&nv_crtc->flip_list_lock);
 }
@@ -348,7 +383,8 @@ static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
  * nv_drm_crtc_dequeue_flip - Dequeue nv_drm_flip object to flip_list of crtc.
  */
 static inline
-struct nv_drm_flip *nv_drm_crtc_dequeue_flip(struct nv_drm_crtc *nv_crtc)
+struct nv_drm_flip *nv_drm_crtc_dequeue_flip(struct nv_drm_crtc *nv_crtc,
+                                            u64 latch_gpu_time)
 {
     struct nv_drm_flip *nv_flip = NULL;
     uint32_t pending_events = 0;
@@ -357,6 +393,9 @@ struct nv_drm_flip *nv_drm_crtc_dequeue_flip(struct nv_drm_crtc *nv_crtc)
     nv_flip = list_first_entry_or_null(&nv_crtc->flip_list,
                                        struct nv_drm_flip, list_entry);
     if (likely(nv_flip != NULL)) {
+        if (latch_gpu_time != 0 && nv_flip->submitted_at) {
+            nv_flip->latch_gpu_time = latch_gpu_time;
+        }
         /*
          * Decrement pending_event count and dequeue flip object if
          * pending_event count becomes 0.

@@ -28,7 +28,7 @@
 #include "nvidia-drm-drv.h"
 
 static struct NvKmsKapiFunctionsTable nvKmsFuncsTable = {
-    .versionString = NV_VERSION_STRING,
+    .versionString = NVKMS_KAPI_VERSION_STRING,
 };
 
 const struct NvKmsKapiFunctionsTable* const nvKms = &nvKmsFuncsTable;
@@ -47,7 +47,7 @@ int nv_drm_init(void)
     if (!nvKmsKapiGetFunctionsTable(&nvKmsFuncsTable)) {
         NV_DRM_LOG_ERR(
             "Version mismatch: nvidia-modeset.ko(%s) nvidia-drm.ko(%s)",
-            nvKmsFuncsTable.versionString, NV_VERSION_STRING);
+            nvKmsFuncsTable.versionString, NVKMS_KAPI_VERSION_STRING);
         return -EINVAL;
     }
 
