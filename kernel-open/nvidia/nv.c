@@ -172,6 +172,7 @@ static DECLARE_BITMAP(nv_linux_minor_bitmap, NV_MINOR_DEVICE_NUMBER_REGULAR_MAX 
 
 // Global state for the control device
 nv_linux_state_t nv_ctl_device = { { 0 } };
+static NvBool nv_ctl_device_allow_no_gpu;
 
 // cdev covering the region of regular (non-control) devices
 static struct cdev nv_linux_devices_cdev;
@@ -1076,6 +1077,7 @@ static int __init nvidia_init_module(void)
         goto drivers_exit;
     }
 
+    nv_ctl_device_allow_no_gpu = is_nvswitch_present;
     rc = nv_register_chrdev(NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE, 1,
             &nv_linux_control_device_cdev, "nvidiactl", &nvidia_fops);
     if (rc < 0)
@@ -3446,8 +3448,25 @@ nvidia_ctl_open(
     nv_linux_state_t *nvl = &nv_ctl_device;
     nv_state_t *nv = NV_STATE_PTR(nvl);
     nv_linux_file_private_t *nvlfp = NV_GET_LINUX_FILE_PRIVATE(file);
+    nv_linux_state_t *gpu_nvl;
 
     nv_printf(NV_DBG_INFO, "NVRM: nvidia_ctl_open\n");
+
+    /* Serialize new control references with GPU removal and registration. */
+    LOCK_NV_LINUX_DEVICES();
+    for (gpu_nvl = nv_linux_devices; gpu_nvl != NULL; gpu_nvl = gpu_nvl->next)
+    {
+        nv_state_t *gpu_nv = NV_STATE_PTR(gpu_nvl);
+
+        if (!(READ_ONCE(gpu_nv->flags) & NV_FLAG_IN_SURPRISE_REMOVAL))
+            break;
+    }
+
+    if (gpu_nvl == NULL && !nv_ctl_device_allow_no_gpu)
+    {
+        UNLOCK_NV_LINUX_DEVICES();
+        return -ENODEV;
+    }
 
     down(&nvl->ldata_lock);
 
@@ -3461,6 +3480,7 @@ nvidia_ctl_open(
 
     atomic64_inc(&nvl->usage_count);
     up(&nvl->ldata_lock);
+    UNLOCK_NV_LINUX_DEVICES();
 
     return 0;
 }
