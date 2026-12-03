@@ -185,7 +185,8 @@ gpushareddataDestruct_IMPL(GpuUserSharedData *pData)
     // On object destruction, reset to default and re-trigger polling param calculation.
     pData->polledDataMask = 0U;
     pData->pollingIntervalMs = pGpu->userSharedData.defaultPollingIntervalMs;
-    NV_CHECK(LEVEL_ERROR, _handlePollMaskHelper(pGpu, NV_FALSE, NV_TRUE) == NV_OK);
+    if (!gpuIsExternalGpuSurpriseRemoval(pGpu))
+        NV_CHECK(LEVEL_ERROR, _handlePollMaskHelper(pGpu, NV_FALSE, NV_TRUE) == NV_OK);
 
     memdescRemoveRef(pGpu->userSharedData.pMemDesc);
     memDestructCommon(pMemory);
@@ -718,7 +719,7 @@ _gpuRusdRequestPermanentDataPollCallback
 {
     OBJGPU *pGpu = gpumgrGetGpu(gpuInstance);
     
-    if (pGpu == NULL)
+    if (pGpu == NULL || gpuIsExternalGpuSurpriseRemoval(pGpu))
         return;
 
     NV_CHECK(LEVEL_ERROR, _handlePollMaskHelper(pGpu, NV_TRUE, NV_FALSE) == NV_OK);

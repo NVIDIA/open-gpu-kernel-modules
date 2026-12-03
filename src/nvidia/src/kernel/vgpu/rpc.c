@@ -89,6 +89,7 @@
 #include "ctrl/ctrl0000/ctrl0000gpuacct.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
 #include "ctrl/ctrl0000/ctrl0000system.h"
+#include "ctrl/ctrl0080/ctrl0080internal.h"
 #include "ctrl/ctrl83de.h"
 #include "ctrl/ctrla0bc.h"
 #include "ctrl/ctrla0bd.h"
@@ -11508,6 +11509,18 @@ NV_STATUS rpcRmApiControl_GSP
     if (pCallContext->pControlParams != NULL)
     {
         resCtrlFlags = pCallContext->pControlParams->flags;
+    }
+
+    // The host has released its ZBC reference. Skip the firmware update after unplug.
+    if (cmd == NV0080_CTRL_CMD_INTERNAL_MEMSYS_SET_ZBC_REFERENCED &&
+        !(resCtrlFlags & NVOS54_FLAGS_FINN_SERIALIZED) &&
+        paramsSize == sizeof(NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS) &&
+        pParamStructPtr != NULL &&
+        !((const NV0080_CTRL_INTERNAL_MEMSYS_SET_ZBC_REFERENCED_PARAMS *)pParamStructPtr)->bZbcSurfacesExist &&
+        gpuIsExternalGpuSurpriseRemoval(pGpu))
+    {
+        status = NV_OK;
+        goto done;
     }
 
     if (resCtrlFlags & NVOS54_FLAGS_FINN_SERIALIZED)

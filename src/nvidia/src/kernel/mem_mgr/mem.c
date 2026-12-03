@@ -549,13 +549,17 @@ _memUnregisterFromGsp
         return;
     }
 
-    NV_RM_RPC_FREE(pMemory->pGpu,
-                   pClient->hClient,
-                   hParent,
-                   hMemory,
-                   status);
+    if (!gpuIsExternalGpuSurpriseRemoval(pMemory->pGpu))
+    {
+        NV_RM_RPC_FREE(pMemory->pGpu,
+                       pClient->hClient,
+                       hParent,
+                       hMemory,
+                       status);
+    }
 
-    if (status == NV_OK)
+    if (status == NV_OK ||
+        (status == NV_ERR_GPU_IS_LOST && gpuIsExternalGpuSurpriseRemoval(pMemory->pGpu)))
     {
         // Mark memory as not registered in GSP
         pMemory->bRegisteredWithGsp = NV_FALSE;
