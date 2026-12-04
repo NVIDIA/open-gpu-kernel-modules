@@ -41,13 +41,18 @@
 /*
  * in_hardirq() was added in v5.11-rc1 (2020-12-15) to replace in_irq().
  * Fall back to in_irq() for older kernels that don't have in_hardirq().
+ *
+ * Both macros expand to (preempt_count() & HARDIRQ_MASK), i.e. bits 16..19.
+ * NvBool is NvU8, so the mask must be normalized to 0/1 before it is
+ * returned; otherwise the set bits are truncated away and this function
+ * returns NV_FALSE even in hard IRQ context.
  */
 static inline NvBool nv_in_hardirq(void)
 {
 #if defined(in_hardirq)
-    return in_hardirq();
+    return !!in_hardirq();
 #else
-    return in_irq();
+    return !!in_irq();
 #endif
 }
 
