@@ -22,6 +22,7 @@
  */
 #include "rmapi/rmapi.h"
 #include "entry_points.h"
+#include "class/cl0000.h"
 #include "deprecated_context.h"
 #include "os/os.h"
 
@@ -61,7 +62,7 @@ static void _nv04AllocWithSecInfo(NVOS21_PARAMETERS*, API_SECURITY_INFO);
 static void _nv04AllocWithAccessSecInfo(NVOS64_PARAMETERS*, API_SECURITY_INFO);
 static void _nv04ControlWithSecInfo(NVOS54_PARAMETERS*, API_SECURITY_INFO, NvBool bInternalCall);
 static void _nv01FreeWithSecInfo(NVOS00_PARAMETERS*, API_SECURITY_INFO);
-static void _nv04AllocWithAccess(NVOS64_PARAMETERS*, NvBool);
+static void _nv04AllocWithAccess(NVOS64_PARAMETERS*, NvBool, NvU32);
 static void _nv04MapMemoryWithSecInfo(NVOS33_PARAMETERS*, API_SECURITY_INFO);
 static void _nv04UnmapMemoryWithSecInfo(NVOS34_PARAMETERS*, API_SECURITY_INFO);
 static void _nv04MapMemoryDmaWithSecInfo(NVOS46_PARAMETERS*, API_SECURITY_INFO);
@@ -83,7 +84,7 @@ void Nv01AllocObject(NVOS05_PARAMETERS *pArgs)                      { _nv01Alloc
 void Nv01Free(NVOS00_PARAMETERS *pArgs)                             { _nv01Free(pArgs, NV_TRUE); }
 void Nv04AddVblankCallback(NVOS61_PARAMETERS *pArgs)                { _nv04AddVblankCallback(pArgs, NV_TRUE); }
 void Nv04Alloc(NVOS21_PARAMETERS *pArgs)                            { _nv04Alloc(pArgs, NV_TRUE); }
-void Nv04AllocWithAccess(NVOS64_PARAMETERS *pArgs)                  { _nv04AllocWithAccess(pArgs, NV_TRUE); }
+void Nv04AllocWithAccess(NVOS64_PARAMETERS *pArgs)                  { _nv04AllocWithAccess(pArgs, NV_TRUE, RMAPI_ALLOC_FLAGS_NONE); }
 void Nv04AllocContextDma(NVOS39_PARAMETERS *pArgs)                  { _nv04AllocContextDma(pArgs, NV_TRUE); }
 void Nv04BindContextDma(NVOS49_PARAMETERS *pArgs)                   { _nv04BindContextDma(pArgs, NV_TRUE); }
 void Nv04Control(NVOS54_PARAMETERS  *pArgs)                         { _nv04Control(pArgs, NV_TRUE, NV_FALSE); }
@@ -102,7 +103,7 @@ void Nv01AllocObjectUser(NVOS05_PARAMETERS *pArgs)                  { _nv01Alloc
 void Nv01FreeUser(NVOS00_PARAMETERS *pArgs)                         { _nv01Free(pArgs, NV_TRUE); }
 void Nv04AddVblankCallbackUser(NVOS61_PARAMETERS *pArgs)            { _nv04AddVblankCallback(pArgs, NV_TRUE); }
 void Nv04AllocUser(NVOS21_PARAMETERS *pArgs)                        { _nv04Alloc(pArgs, NV_TRUE); }
-void Nv04AllocWithAccessUser(NVOS64_PARAMETERS *pArgs)              { _nv04AllocWithAccess(pArgs, NV_TRUE); }
+void Nv04AllocWithAccessUser(NVOS64_PARAMETERS *pArgs)              { _nv04AllocWithAccess(pArgs, NV_TRUE, RMAPI_ALLOC_FLAGS_NONE); }
 void Nv04AllocContextDmaUser(NVOS39_PARAMETERS *pArgs)              { _nv04AllocContextDma(pArgs, NV_TRUE); }
 void Nv04BindContextDmaUser(NVOS49_PARAMETERS *pArgs)               { _nv04BindContextDma(pArgs, NV_TRUE); }
 void Nv04ControlUser(NVOS54_PARAMETERS  *pArgs)                     { _nv04Control(pArgs, NV_TRUE, NV_FALSE); }
@@ -121,7 +122,7 @@ void Nv01AllocObjectKernel(NVOS05_PARAMETERS *pArgs)                { _nv01Alloc
 void Nv01FreeKernel(NVOS00_PARAMETERS *pArgs)                       { _nv01Free(pArgs, NV_FALSE); }
 void Nv04AddVblankCallbackKernel(NVOS61_PARAMETERS *pArgs)          { _nv04AddVblankCallback(pArgs, NV_FALSE); }
 void Nv04AllocKernel(NVOS21_PARAMETERS *pArgs)                      { _nv04Alloc(pArgs, NV_FALSE); }
-void Nv04AllocWithAccessKernel(NVOS64_PARAMETERS *pArgs)            { _nv04AllocWithAccess(pArgs, NV_FALSE); }
+void Nv04AllocWithAccessKernel(NVOS64_PARAMETERS *pArgs)            { _nv04AllocWithAccess(pArgs, NV_FALSE, RMAPI_ALLOC_FLAGS_NONE); }
 void Nv04AllocContextDmaKernel(NVOS39_PARAMETERS *pArgs)            { _nv04AllocContextDma(pArgs, NV_FALSE); }
 void Nv04BindContextDmaKernel(NVOS49_PARAMETERS *pArgs)             { _nv04BindContextDma(pArgs, NV_FALSE); }
 void Nv04ControlKernel(NVOS54_PARAMETERS  *pArgs)                   { _nv04Control(pArgs, NV_FALSE, NV_FALSE); }
@@ -258,11 +259,11 @@ NV04_ALLOC_WITH_ACCESS
 static void _nv04AllocWithAccess
 (
     NVOS64_PARAMETERS *pArgs,
-    NvBool             bUserModeArgs
+    NvBool             bUserModeArgs,
+    NvU32              flags
 )
 {
     RM_API            *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL);
-    NvU32              flags = RMAPI_ALLOC_FLAGS_NONE;
     API_SECURITY_INFO  secInfo;
 
     XlateUserModeArgsToSecInfo(bUserModeArgs, NV_FALSE, &secInfo);
@@ -274,6 +275,17 @@ static void _nv04AllocWithAccess
                                              pArgs->hClass, pArgs->pAllocParms, pArgs->paramsSize, flags,
                                              pArgs->pRightsRequested, &secInfo);
 } // end of _nv04AllocWithAccess()
+
+NvU32 Nv04AllocModesetRootKernel(NvHandle *pClient)
+{
+    NVOS64_PARAMETERS args = {0};
+
+    args.hClass = NV01_ROOT;
+    args.pAllocParms = NV_PTR_TO_NvP64(pClient);
+    _nv04AllocWithAccess(&args, NV_FALSE, RMAPI_ALLOC_FLAGS_MODESET_ROOT);
+
+    return args.status;
+}
 
 static void _nv04AllocWithAccessSecInfo
 (

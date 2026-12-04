@@ -90,6 +90,7 @@ void        Nv01AllocMemoryKernel                 (NVOS02_PARAMETERS*);
 void        Nv01AllocObjectKernel                 (NVOS05_PARAMETERS*);
 void        Nv04AllocKernel                       (NVOS21_PARAMETERS*);
 void        Nv04AllocWithAccessKernel             (NVOS64_PARAMETERS*);
+NvU32       Nv04AllocModesetRootKernel            (NvHandle*);
 void        Nv01FreeKernel                        (NVOS00_PARAMETERS*);
 void        Nv04ControlKernel                     (NVOS54_PARAMETERS*);
 void        Nv04VidHeapControlKernel              (NVOS32_PARAMETERS*);

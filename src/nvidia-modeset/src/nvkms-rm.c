@@ -4203,7 +4203,8 @@ static NvBool OpenDevice(NVDevEvoPtr pDevEvo)
                          &idParams, sizeof(idParams));
 
     if (ret != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR, "Failed to query attached GPUs");
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "Failed to query attached GPUs (RM status 0x%08x)", ret);
         goto fail;
     }
 

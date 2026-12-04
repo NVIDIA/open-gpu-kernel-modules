@@ -151,6 +151,7 @@ void userinfoDestruct_IMPL(struct UserInfo *pUserInfo);
 // Flags for RmClient
 #define RMAPI_CLIENT_FLAG_RM_INTERNAL_CLIENT                     0x00000001
 #define RMAPI_CLIENT_FLAG_DELETE_PENDING                         0x00000002
+#define RMAPI_CLIENT_FLAG_MODESET_ROOT                           0x00000004
 
 // Values for client debugger state
 #define RMAPI_CLIENT_DEBUGGER_STATE_NOT_SET                      0x00000000
