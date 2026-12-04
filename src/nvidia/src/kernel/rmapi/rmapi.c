@@ -1052,6 +1052,17 @@ rmapiDelPendingClients
         ppClient = serverutilGetNextClientUnderLock(ppClient);
         if ((pClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0)
         {
+            //
+            // nvidia-modeset owns this root for the lifetime of the module
+            // and frees it at unload. Keep it, and clear the marker so that
+            // a later GPU detach does not free it once it has no devices.
+            //
+            if ((pClient->Flags & RMAPI_CLIENT_FLAG_MODESET_ROOT) != 0)
+            {
+                pClient->Flags &= ~RMAPI_CLIENT_FLAG_DELETE_PENDING;
+                continue;
+            }
+
             // Only free clients that have no devices left
             it = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
             if (!clientRefIterNext(pRsClient, &it))

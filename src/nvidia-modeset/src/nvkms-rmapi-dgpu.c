@@ -27,6 +27,24 @@
 #include "nvkms-rmapi.h"
 #include "nv_assert.h"
 
+NvU32 nvRmApiAllocModesetRoot(NvU32 *pClient)
+{
+    nvidia_kernel_rmapi_ops_t ops = { 0 };
+
+    ops.op = NV_KERNEL_RMAPI_OP_ALLOC_MODESET_ROOT;
+
+    /* Left in place if RM does not handle the operation. */
+    ops.params.allocModesetRoot.status = NV_ERR_NOT_SUPPORTED;
+
+    nvkms_call_rm(&ops);
+
+    if (ops.params.allocModesetRoot.status == NV_OK) {
+        *pClient = ops.params.allocModesetRoot.client;
+    }
+
+    return ops.params.allocModesetRoot.status;
+}
+
 NvU32 nvRmApiAlloc(
     NvU32 hClient,
     NvU32 hParent,

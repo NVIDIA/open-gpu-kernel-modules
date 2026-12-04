@@ -160,6 +160,7 @@ RM_API *rmapiGetInterface(RMAPI_TYPE rmapiType);
 #define RMAPI_ALLOC_FLAGS_NONE                    0
 #define RMAPI_ALLOC_FLAGS_SKIP_RPC                NVBIT(0)
 #define RMAPI_ALLOC_FLAGS_SERIALIZED              NVBIT(1)
+#define RMAPI_ALLOC_FLAGS_MODESET_ROOT            NVBIT(2)
 
 // Flags for RM_API::Free
 #define RMAPI_FREE_FLAGS_NONE                     0
