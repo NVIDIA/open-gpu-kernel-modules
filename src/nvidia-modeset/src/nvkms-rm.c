@@ -3622,6 +3622,17 @@ NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head,
 
     *stoppedBase = FALSE;
 
+    /*
+     * The main layer channel can be NULL if the display channels were torn
+     * down and never reallocated, e.g. after RM failed to restore the GPU
+     * on resume.  Fail cleanly instead of dereferencing it.
+     */
+    if (pMainLayerChannel == NULL) {
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "No main layer channel allocated for head %d", head);
+        return FALSE;
+    }
+
     do {
         if (!pDevEvo->hal->IsChannelMethodPending(pDevEvo,
                                                   pMainLayerChannel,
