@@ -1011,6 +1011,17 @@ static void EnableHdmiAudio(const NVDispEvoRec *pDispEvo,
     }
 }
 
+/*
+ * Return TRUE if the Short Audio Descriptor has a non-reserved audio format
+ * code. Unused entries in NVT_EDID_CEA861_INFO::audio[] are zero, so they
+ * are reported as reserved as well.
+ */
+static NvBool IsValidSad(const NVT_3BYTES *pSad)
+{
+    return (pSad->byte1 & NVT_CEA861_AUDIO_FORMAT_MASK) !=
+           (NVT_CEA861_AUDIO_FORMAT_RSVD << NVT_CEA861_AUDIO_FORMAT_SHIFT);
+}
+
 static const NVT_EDID_CEA861_INFO *GetMaxSampleRateExtBlock(
     const NVDpyEvoRec *pDpyEvo,
     const NVParsedEdidEvoRec *pParsedEdid,
@@ -1037,11 +1048,10 @@ static const NVT_EDID_CEA861_INFO *GetMaxSampleRateExtBlock(
         /* loop through all SAD to find out the max supported rate */
         for (i = 0; i < NVT_CEA861_AUDIO_MAX_DESCRIPTOR; i++) {
 
-            const NvU8 byte1 = pTmpExt861->audio[i].byte1;
             const NvU8 byte2 = pTmpExt861->audio[i].byte2;
 
-            if (byte1 == 0) {
-                break;
+            if (!IsValidSad(&pTmpExt861->audio[i])) {
+                continue;
             }
 
             if ((byte2 & NVT_CEA861_AUDIO_SAMPLE_RATE_MASK) > sampleRateMask) {
@@ -1141,19 +1151,13 @@ static NvBool FillELDBuffer(const NVDpyEvoRec *pDpyEvo,
     pEld->buffer[4] =
         (pDpyEvo->edid.isNativeDID ? NVT_CEA861_REV_B : pExt861->revision) << 5;
 
-    /* offset 5: SAD_Count */
-    SADCount = 0;
-    while (SADCount < NVT_CEA861_AUDIO_MAX_DESCRIPTOR &&
-           pExt861->audio[SADCount].byte1 != 0) {
-        SADCount++;
-    }
-    pEld->buffer[5] = SADCount << 4;
+    /* offset 5: SAD_Count; filled in below, once the SADs are copied */
 
     /* offset 5: Conn_Type */
     if (isDisplayPort) {
-        pEld->buffer[5] |= NVT_ELD_CONN_TYPE_DP << 2;
+        pEld->buffer[5] = NVT_ELD_CONN_TYPE_DP << 2;
     } else {
-        pEld->buffer[5] |= NVT_ELD_CONN_TYPE_HDMI << 2;
+        pEld->buffer[5] = NVT_ELD_CONN_TYPE_HDMI << 2;
     }
 
     /* offset 5 b0: HDCP; always 0 for now */
@@ -1214,16 +1218,33 @@ static NvBool FillELDBuffer(const NVDpyEvoRec *pDpyEvo,
         nvkms_memcpy(&pEld->buffer[20], name, monitorNameLen);
     }
 
-    /* offset 20 + MNL ~ 20 + MNL + (3 * SAD_Count) - 1 : CEA_SADs */
-    if (SADCount) {
-        const size_t sadSize = SADCount * sizeof(NVT_3BYTES);
-        const size_t bufferSize = sizeof(pEld->buffer) - monitorNameLen - 20;
-        const size_t copySize = NV_MIN(bufferSize, sadSize);
-        nvAssert(copySize == sadSize);
+    /*
+     * offset 20 + MNL ~ 20 + MNL + (3 * SAD_Count) - 1 : CEA_SADs
+     *
+     * Skip SADs with a reserved audio format code instead of stopping at the
+     * first one: some sinks place reserved (all zero) SADs ahead of valid
+     * ones in their audio data block. SAD_Count is a 4-bit field, so at most
+     * 15 SADs fit in the ELD.
+     */
+    SADCount = 0;
+    for (i = 0; i < ARRAY_LEN(pExt861->audio); i++) {
+        const size_t sadOffset =
+            20 + monitorNameLen + SADCount * sizeof(NVT_3BYTES);
 
-        nvkms_memcpy(&pEld->buffer[20 + monitorNameLen],
-                     &pExt861->audio[0], copySize);
+        if (!IsValidSad(&pExt861->audio[i])) {
+            continue;
+        }
+
+        if ((SADCount >= 15) ||
+            ((sadOffset + sizeof(NVT_3BYTES)) > sizeof(pEld->buffer))) {
+            break;
+        }
+
+        nvkms_memcpy(&pEld->buffer[sadOffset], &pExt861->audio[i],
+                     sizeof(NVT_3BYTES));
+        SADCount++;
     }
+    pEld->buffer[5] |= SADCount << 4;
 
     /*
      * The reserved section is not used yet.
@@ -1925,8 +1946,8 @@ static void LogEdidCea861Info(NVEvoInfoStringPtr pInfoString,
         byte2 = pExt861->audio[audioIndex].byte2;
         byte3 = pExt861->audio[audioIndex].byte3;
 
-        if (byte1 == 0) {
-            break;
+        if (!IsValidSad(&pExt861->audio[audioIndex])) {
+            continue;
         }
 
         nvEvoLogInfoString(pInfoString,
