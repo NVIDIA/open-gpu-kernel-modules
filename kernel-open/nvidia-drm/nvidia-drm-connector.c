@@ -313,9 +313,21 @@ done:
 
     nv_drm_free(pDetectParams);
 
-    if (status == connector_status_disconnected &&
-        nv_connector->modeset_permission_filep) {
-        nv_drm_connector_revoke_permissions(dev, nv_connector);
+    if (status == connector_status_disconnected) {
+        struct drm_display_mode *mode, *tmp;
+
+        /*
+         * An override EDID adds modes to probed_modes, which the probe
+         * helper only drains for connected connectors.
+         */
+        list_for_each_entry_safe(mode, tmp, &connector->probed_modes, head) {
+            list_del(&mode->head);
+            drm_mode_destroy(dev, mode);
+        }
+
+        if (nv_connector->modeset_permission_filep) {
+            nv_drm_connector_revoke_permissions(dev, nv_connector);
+        }
     }
 
     return status;
