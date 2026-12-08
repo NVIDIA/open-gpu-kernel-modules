@@ -179,6 +179,13 @@ struct NvKmsKapiDeviceResourcesInfo {
         NvBool contiguousPhysicalMappings;
 
         /*
+         * Whether infoframe, colorimetry, VSIF and ALLM changes are applied
+         * by a flip; otherwise applyModeSetConfig() takes its modeset route
+         * for them.
+         */
+        NvBool supportsFlipSynchronizedInfoframes;
+
+        /*
          * Whether this device is an SoC product whose display is driven by
          * the dGPU-style display class and needs the resume connector
          * re-probe workaround (bug 6422321).  Do not use this for anything
@@ -548,6 +555,8 @@ struct NvKmsKapiAllocateDeviceParams {
     void *privateData;
     /* [IN] Event callback */
     void (*eventCallback)(const struct NvKmsKapiEvent *event);
+    /* [IN] Read latch timestamps from window completion notifiers. */
+    NvBool trackFlipTimestamps;
 };
 
 struct NvKmsKapiDynamicDisplayParams {
@@ -1697,6 +1706,30 @@ struct NvKmsKapiFunctionsTable {
         struct NvKmsKapiDevice *device,
         const NvU32 head,
         struct NvKmsKapiVblankIntrCallback *pCallback);
+
+    /*!
+     * Read the latch timestamp in the completion notifier slot of the last
+     * flip programmed on a layer.
+     *
+     * The flip-occurred event for a window can precede its latch, so callers
+     * poll this from later vblanks.  Requires trackFlipTimestamps.  May sleep.
+     *
+     * The slot is reset before that flip, but a FINISHED write from an
+     * earlier flip using the same slot can race the reset, so a nonzero
+     * timestamp may be older than this flip; callers must check it against
+     * when they submitted the flip.  An immediate (tearing) FINISHED write is
+     * treated as not written yet.
+     *
+     * \param [out] latchGpuTimeNs  GPU time of the latch, or 0 while the slot
+     *                              has no non-tearing timestamp.
+     *
+     * \return NV_FALSE if the layer's last flip programmed no completion
+     *         notifier (no surface, or an update that left the surface and
+     *         notifier unchanged), or its BEGUN write reports an immediate
+     *         (tearing) flip, so no latch time will become available.
+     */
+    NvBool (*readFlipLatch)(struct NvKmsKapiDevice *device,
+                            NvU32 head, NvU32 layer, NvU64 *latchGpuTimeNs);
 };
 
 /** @} */

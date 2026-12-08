@@ -402,6 +402,13 @@ failed:
  */
 static void KmsFreeDevice(struct NvKmsKapiDevice *device)
 {
+    /* Stop readFlipLatch() from touching the notifier surface freed below. */
+    if (device->trackFlipTimestamps) {
+        nvkms_sema_down(device->pSema);
+        device->notifierTimingClosed = NV_TRUE;
+        nvkms_sema_up(device->pSema);
+    }
+
     /* Free notifier and semaphore memory */
 
     nvKmsKapiFreeNisoSurface(device, &device->semaphore);
@@ -966,6 +973,7 @@ static struct NvKmsKapiDevice* AllocateDevice
 
     device->privateData = params->privateData;
     device->eventCallback = params->eventCallback;
+    device->trackFlipTimestamps = params->trackFlipTimestamps;
 
     return device;
 
@@ -1168,6 +1176,8 @@ static NvBool GetDeviceResourcesInfo
     info->caps.isSocDgpuDisplayNeedingWar = device->isSocDgpuDisplayNeedingWar;
     info->caps.genericPageKind = device->caps.genericPageKind;
     info->caps.contiguousPhysicalMappings = !device->coherentGpuMemory;
+    info->caps.supportsFlipSynchronizedInfoframes =
+        device->caps.supportsFlipSynchronizedInfoframes;
 
     info->vtFbBaseAddress = device->vtFbBaseAddress;
     info->vtFbSize = device->vtFbSize;
@@ -2837,6 +2847,29 @@ static void NvKmsKapiCursorConfigToKms(
     }
 }
 
+/*
+ * Clear the slot before the flip that writes it is submitted, so a latch read
+ * for this flip cannot return the timestamp of the slot's previous use.
+ */
+static void AdvanceFlipNotifier(struct NvKmsKapiDevice *device,
+                                NvU32 head, NvU32 layer, NvU32 nextIndex,
+                                NvBool hasNotifier)
+{
+    if (device->trackFlipTimestamps) {
+        nvkms_sema_down(device->pSema);
+        device->layerState[head][layer].latchPending =
+            !device->notifierTimingClosed && hasNotifier;
+        if (device->layerState[head][layer].latchPending) {
+            nvKmsResetNotifier(NVKMS_KAPI_NOTIFIER_INDEX(head, layer, nextIndex),
+                               device->notifier.pLinearAddress);
+        }
+    }
+    device->layerState[head][layer].currFlipNotifierIndex = nextIndex;
+    if (device->trackFlipTimestamps) {
+        nvkms_sema_up(device->pSema);
+    }
+}
+
 static NvBool NvKmsKapiOverlayLayerConfigToKms(
     struct NvKmsKapiDevice *device,
     const struct NvKmsKapiLayerRequestedConfig *layerRequestedConfig,
@@ -3044,8 +3077,9 @@ static NvBool NvKmsKapiOverlayLayerConfigToKms(
          * only validated configuration is expected
          * to commit.
          */
-        device->layerState[head][layer].
-            currFlipNotifierIndex = nextIndex;
+        AdvanceFlipNotifier(device, head, layer, nextIndex,
+                            layerConfig->surface != NULL &&
+                            params->layer[layer].completionNotifier.specified);
     }
 
     return NV_TRUE;
@@ -3252,8 +3286,9 @@ static NvBool NvKmsKapiPrimaryLayerConfigToKms(
          * only validated configuration is expected
          * to commit.
          */
-        device->layerState[head][NVKMS_MAIN_LAYER].
-            currFlipNotifierIndex = nextIndex;
+        AdvanceFlipNotifier(device, head, NVKMS_MAIN_LAYER, nextIndex,
+                            layerConfig->surface != NULL &&
+                            params->layer[NVKMS_MAIN_LAYER].completionNotifier.specified);
     }
 
     return NV_TRUE;
@@ -3888,6 +3923,52 @@ static NvBool ApplyModeSetConfig(
 }
 
 /*
+ * The window writes the slot when the flip latches (BEGUN) and again, with the
+ * same timestamp, when a later flip replaces it (FINISHED). Its flip-occurred
+ * event can arrive before either write.
+ *
+ * pSema is a leaf here and in AdvanceFlipNotifier(): nothing else is acquired
+ * while it is held, so this is safe to call from nvidia-drm's vblank work,
+ * which runs inside an nvkms_lock section.
+ */
+static NvBool ReadFlipLatch(struct NvKmsKapiDevice *device,
+                            NvU32 head, NvU32 layer, NvU64 *latchGpuTimeNs)
+{
+    struct nvKmsParsedNotifier notifier = { };
+    NvBool tracked = NV_FALSE;
+
+    *latchGpuTimeNs = 0;
+    if (!device->trackFlipTimestamps || head >= device->numHeads ||
+        layer >= NVKMS_MAX_LAYERS_PER_HEAD) {
+        return NV_FALSE;
+    }
+
+    nvkms_sema_down(device->pSema);
+    if (!device->notifierTimingClosed && device->layerState[head][layer].latchPending) {
+        const NvU32 slot = device->layerState[head][layer].currFlipNotifierIndex;
+
+        nvKmsParseNotifier(NVKMS_KAPI_NOTIFIER_INDEX(head, layer, slot),
+                           device->notifier.pLinearAddress, &notifier);
+        /*
+         * Only BEGUN says how this flip was presented: a FINISHED write can be
+         * left in the slot by an earlier flip if it raced the reset, so an
+         * immediate FINISHED is treated as not written yet.
+         */
+        if (notifier.timeStampValid && notifier.tearing) {
+            tracked = notifier.status != NVKMS_NOTIFIER_STATUS_BEGUN;
+        } else {
+            tracked = NV_TRUE;
+            if (notifier.timeStampValid) {
+                *latchGpuTimeNs = notifier.timeStamp;
+            }
+        }
+    }
+    nvkms_sema_up(device->pSema);
+
+    return tracked;
+}
+
+/*
  * This executes without the nvkms_lock held. The lock will be grabbed
  * during the kapi dispatching contained in this function.
  */
@@ -4263,6 +4344,7 @@ NvBool nvKmsKapiGetFunctionsTableInternal
 
     funcsTable->registerVblankIntrCallback = RegisterVblankIntrCallback;
     funcsTable->unregisterVblankIntrCallback = UnregisterVblankIntrCallback;
+    funcsTable->readFlipLatch = ReadFlipLatch;
 
     return NV_TRUE;
 }
