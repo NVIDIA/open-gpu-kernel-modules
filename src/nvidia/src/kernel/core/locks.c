@@ -1932,7 +1932,10 @@ rmGpuLocksRelease(NvU32 flags, OBJGPU *pDpcGpu)
         return NV_ERR_INVALID_STATE;
     }
 
-    _rmGpuLocksHandleDeferredWork(gpuMask);
+    if (!(flags & GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK))
+    {
+        _rmGpuLocksHandleDeferredWork(gpuMask);
+    }
     status = _rmGpuLocksRelease(gpuMask, flags, pDpcGpu, NV_RETURN_ADDRESS());
 
     pCallContext = resservGetTlsCallContext();
@@ -1989,7 +1992,10 @@ rmGpuGroupLockRelease(GPU_MASK gpuMask, NvU32 flags)
         pDpcGpu = gpumgrGetGpu(portUtilCountTrailingZeros32(gpuMask));
     }
 
-    _rmGpuLocksHandleDeferredWork(gpuMask);
+    if (!(flags & GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK))
+    {
+        _rmGpuLocksHandleDeferredWork(gpuMask);
+    }
     _rmGpuLocksRelease(gpuMask, flags, pDpcGpu, NV_RETURN_ADDRESS());
 }
 
@@ -2024,7 +2030,10 @@ rmDeviceGpuLocksRelease(OBJGPU *pGpu, NvU32 flags, OBJGPU *pDpcGpu)
         return NV_OK;
     }
 
-    _rmGpuLocksHandleDeferredWork(gpuMask);
+    if (!(flags & GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK))
+    {
+        _rmGpuLocksHandleDeferredWork(gpuMask);
+    }
     status = _rmGpuLocksRelease(gpuMask, flags, pDpcGpu, NV_RETURN_ADDRESS());
 
     pCallContext = resservGetTlsCallContext();
@@ -2073,7 +2082,10 @@ rmDeviceGpuLocksReleaseAndThreadStateFreeDeferredIntHandlerOptimized(OBJGPU *pGp
         return NV_OK;
     }
 
-    _rmGpuLocksHandleDeferredWork(rmGpuLocksGpuMask);
+    if (!(flags & GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK))
+    {
+        _rmGpuLocksHandleDeferredWork(rmGpuLocksGpuMask);
+    }
 
     threadStateGpuMask = gpumgrGetGpuMask(pGpu);
     gpuInstance = 0;
