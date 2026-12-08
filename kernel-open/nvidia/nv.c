@@ -3084,6 +3084,11 @@ nvidia_isr(
     NvU64 currentTime = 0;
     NvBool found_irq = NV_FALSE;
 
+    if (nv_check_gpu_state(nv) == NV_ERR_GPU_IS_LOST)
+    {
+        return IRQ_NONE;
+    }
+
     rm_gpu_handle_mmu_faults(nvl->sp[NV_DEV_STACK_ISR], nv, &rm_serviceable_fault_cnt);
     rm_fault_handling_needed = (rm_serviceable_fault_cnt != 0);
 
@@ -3232,12 +3237,17 @@ nvidia_isr_common_bh(
     status = nv_check_gpu_state(nv);
     if (status == NV_ERR_GPU_IS_LOST)
     {
-        nv_printf(NV_DBG_INFO, "NVRM: GPU is lost, skipping ISR bottom half\n");
+        nv_printf(NV_DBG_INFO,
+            "NVRM: GPU is lost, releasing ISR bottom half lock without servicing hardware\n");
     }
-    else
-    {
-        rm_isr_bh(sp, nv);
-    }
+
+    /*
+     * Always invoke rm_isr_bh() so the RM GPU lock acquired by the top-half
+     * ISR is released even if the GPU became inaccessible in the meantime.
+     * RmIsrBottomHalf() skips hardware servicing and HW interrupt toggling
+     * when NV_IS_DEVICE_INACCESSIBLE(nv) is true.
+     */
+    rm_isr_bh(sp, nv);
 
     return IRQ_HANDLED;
 }
