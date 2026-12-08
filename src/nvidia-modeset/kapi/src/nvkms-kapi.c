@@ -1512,9 +1512,9 @@ static NvBool GetDynamicDisplayInfo(
 
     pParamsDpyDynamic->request.forceDisconnected = params->forceDisconnected;
 
-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
-                                   NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA,
-                                   pParamsDpyDynamic, sizeof(*pParamsDpyDynamic));
+    status = nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
+                                              NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA,
+                                              pParamsDpyDynamic, sizeof(*pParamsDpyDynamic));
 
     if (!status) {
         nvKmsKapiLogDeviceDebug(
@@ -2570,9 +2570,9 @@ static int GetDisplayMode
 
     paramsValidate.request.modeIndex = modeIndex;
 
-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
-                                   NVKMS_IOCTL_VALIDATE_MODE_INDEX,
-                                   &paramsValidate, sizeof(paramsValidate));
+    status = nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
+                                              NVKMS_IOCTL_VALIDATE_MODE_INDEX,
+                                              &paramsValidate, sizeof(paramsValidate));
 
     if (!status) {
         nvKmsKapiLogDeviceDebug(
@@ -2662,9 +2662,9 @@ static NvBool ValidateDisplayMode
 
     NvKmsKapiDisplayModeToKapi(mode, &paramsValidate.request.mode);
 
-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
-                                   NVKMS_IOCTL_VALIDATE_MODE,
-                                   &paramsValidate, sizeof(paramsValidate));
+    status = nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
+                                              NVKMS_IOCTL_VALIDATE_MODE,
+                                              &paramsValidate, sizeof(paramsValidate));
 
     if (!status) {
         nvKmsKapiLogDeviceDebug(
