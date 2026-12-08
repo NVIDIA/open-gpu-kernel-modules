@@ -2531,7 +2531,13 @@ void nv_drm_suspend_resume(NvBool suspend)
              * this to SoC products with dGPU-class display so other
              * GPUs keep the stock resume behavior.
              */
-            if (nv_dev->isSocDgpuDisplayNeedingWar) {
+            /*
+             * Also reprobe when fbdev/fbcon is enabled: console probes racing
+             * with suspend/resume can latch a stale disconnected/empty mode
+             * state (e.g., if nvkms_pm_lock trylock fails during resume).
+             */
+            if (nv_dev->isSocDgpuDisplayNeedingWar ||
+                nv_dev->hasFramebufferConsole) {
                 nv_drm_reprobe_connectors(nv_dev);
             }
         }
