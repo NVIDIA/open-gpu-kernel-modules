@@ -2059,7 +2059,6 @@ typedef struct _NVDispApiHeadStateEvoRec {
 #define NVKMS_VBLANK_INTR_SEMAPHORE_INDEX (NVKMS_MAX_RG_SEMAPHORES_PER_HEAD - 1)
 
     struct {
-        NvU64 triggerToActiveOffsetNs; /* Offset from RG trigger to first active line (nanoseconds) */
         NvBool configured : 1;
     } rgSemaInfo;
 
@@ -2229,6 +2228,35 @@ typedef struct _NVDispEvoRec {
      * Indexed by apiHead.
      */
     NVListRec rgInterruptCallbackList[NVKMS_MAX_HEADS_PER_DISP];
+    /*
+     * RG vblank samples captured in the RM interrupt callback and consumed by
+     * deferred work under nvkms_lock. Only the interrupt callback writes
+     * samples[] and sampleSeq, but RM can run it concurrently (see
+     * RgVBlankCallback), so a writer claims a slot by swapping its seq to 0,
+     * and only over an older publication. A slot is valid for a deferred
+     * work item only while its seq still matches the one the item was queued
+     * with. A work item whose slot was overwritten or never claimed still
+     * reports its vblank, without a timestamp.
+     */
+#define NVKMS_RG_SAMPLE_RING_SIZE 8
+    struct {
+        /* Odd while capture is enabled; lives across core reinitialization. */
+        NvU32 generation;
+        /*
+         * Newest timestamp delivered by deferred work, or the one left in the
+         * DMA slot when capture was enabled. Protected by nvkms_lock.
+         */
+        NvU64 lastGpuTimeNs;
+        NvU32 sampleSeq;
+        struct NvKmsRgSample {
+            NvU32 seq;
+            NvU32 rgLineCount;
+            NvU32 rgFrameCount;
+            NvBool bRgCountValid;
+            NvU64 rgCountTimeNs;
+            NvU64 gpuTimeNs;
+        } samples[NVKMS_RG_SAMPLE_RING_SIZE];
+    } rgCapture[NV_MAX_HEADS];
     /* Cross-head RG semaphore event notification (shared by all API heads) */
     NvU32 rmRgInterruptCallbackHandle;
     NVOS10_EVENT_KERNEL_CALLBACK_EX rgInterruptEventCallback;
@@ -2298,9 +2326,6 @@ typedef struct _NVVBlankCallbackRec {
     void *pUserData;
     NvU32 apiHead;
 } NVVBlankCallbackRec;
-
-typedef void (*NVRgInterruptCallbackProc)(NvU64 clientData,
-                                          NvU64 timestamp);
 
 typedef struct _NVRgInterruptCallbackRec {
     NVListRec rgInterruptCallbackListEntry;

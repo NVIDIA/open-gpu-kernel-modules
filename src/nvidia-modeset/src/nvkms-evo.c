@@ -5283,13 +5283,13 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
         goto failed;
     }
 
+    InitRgSemaDma(pDevEvo);
+
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         nvRmRegisterBacklight(pDispEvo);
 
         nvRmRegisterRgInterruptCallback(pDispEvo);
     }
-
-    InitRgSemaDma(pDevEvo);
 
     // Allow GC6 if no heads are active.
     if (nvAllHeadsInactive(pDevEvo)) {

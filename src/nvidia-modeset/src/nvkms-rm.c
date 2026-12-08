@@ -1856,18 +1856,17 @@ static void ReceiveCpEvent(void *arg, void *pEventDataVoid, NvU32 hEvent,
         0);
 }
 
-NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
-                            NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
-                            struct nvkms_ref_ptr *ref_ptr,
-                            NvU32 parentHandle,
-                            NvU32 eventHandle,
-                            Callback5ArgVoidReturn func,
-                            NvU32 event)
+static NvBool RegisterKernelCallback(NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
+                                     void *arg,
+                                     NvU32 parentHandle,
+                                     NvU32 eventHandle,
+                                     Callback5ArgVoidReturn func,
+                                     NvU32 event)
 {
     NV0005_ALLOC_PARAMETERS allocEventParams = { 0 };
 
     cb->func = func;
-    cb->arg = ref_ptr;
+    cb->arg = arg;
 
     allocEventParams.hParentClient = nvEvoGlobal.clientHandle;
     allocEventParams.hClass        = NV01_EVENT_KERNEL_CALLBACK_EX;
@@ -1880,6 +1879,18 @@ NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
                         NV01_EVENT_KERNEL_CALLBACK_EX,
                         &allocEventParams)
         == NVOS_STATUS_SUCCESS;
+}
+
+NvBool nvRmRegisterCallback(const NVDevEvoRec *pDevEvo,
+                            NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
+                            struct nvkms_ref_ptr *ref_ptr,
+                            NvU32 parentHandle,
+                            NvU32 eventHandle,
+                            Callback5ArgVoidReturn func,
+                            NvU32 event)
+{
+    return RegisterKernelCallback(cb, ref_ptr, parentHandle, eventHandle,
+                                  func, event);
 }
 
 static NvBool RegisterDispCallback(NVOS10_EVENT_KERNEL_CALLBACK_EX *cb,
@@ -5352,107 +5363,214 @@ void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
 }
 
 
-static NvU64 GetVblankTimestamp(NVDispEvoPtr pDispEvo, NvU32 apiHead)
+static NvU64 ReadRgTimestamp(const NVDevEvoRec *pDevEvo, NvU32 head)
 {
-    NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
-    NVEvoDmaPtr pDma;
-    volatile const NvGpuSemaphore *pSema;
-    NvU64 rgHwTimestamp = 0;
-    NvU64 rgCpuTimestamp = 0;
-    NvU64 adjustedTimestamp = 0;
+    volatile const NvGpuSemaphore *sema;
+    NvU32 hi, lo;
 
-    if (head == NV_INVALID_HEAD) {
+    if (!pDevEvo->rgSemaDmaAvailable || head >= pDevEvo->numHeads) {
         return 0;
     }
-
-    pDma = &pDevEvo->rgSemaDma[head].dma;
-    if (pDma->memoryHandle == 0 ||
-        (!pDma->surfaceDesc.bValid && pDma->surfaceDesc.ctxDmaHandle == 0)) {
+    sema = pDevEvo->rgSemaDma[head].dma.cpuAddress;
+    if (sema == NULL) {
         return 0;
     }
-
-    pSema = (volatile const NvGpuSemaphore *)(pDma->cpuAddress);
-    if (pSema == NULL) {
-        return 0;
-    }
-
-    /*
-     * RG timestamp cannot be converted with invalid gpuCpuTimeDiff value '0'.
-     * In this case, return 0 to indicate an invalid timestamp to client. (DRM
-     * can fall back to use best estimate by ktime_get())
-     */
-    if (pDevEvo->gpuCpuTimeDiff == 0) {
-        return 0;
-    }
-
-    /*
-     * Convert RG timestamp to CPU timestamp:
-     * - Read the RG semaphore timestamp (gpu timer domain)
-     * - Subtract the gpu to cpu time diff to convert to CPU time domain
-     */
-    rgHwTimestamp = ((NvU64)pSema->timeStamp.nanoseconds[1] << 32) |
-                    (NvU64)pSema->timeStamp.nanoseconds[0];
-    rgCpuTimestamp = rgHwTimestamp - pDevEvo->gpuCpuTimeDiff;
-
-    /*
-     * Adjust timestamp from RG trigger line to first active line (top of display).
-     * DRM core expects vblank timestamps to correspond to the "physical top of display"
-     * which is the first active/visible line, not the RG semaphore trigger line.
-     */
-    adjustedTimestamp = rgCpuTimestamp + pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs;
-
-    return adjustedTimestamp;
+    hi = sema->timeStamp.nanoseconds[1];
+    lo = sema->timeStamp.nanoseconds[0];
+    return hi == (NvU32)sema->timeStamp.nanoseconds[1] ? ((NvU64)hi << 32) | lo : 0;
 }
 
-static void RgVBlankDeferredWork(void *dataPtr, NvU32 dataU32)
+/*
+ * Arm before submitting the update: the first raster can fire during kickoff.
+ * Deferred work takes nvkms_lock and cannot observe the update half-applied.
+ */
+void nvRmSetRgCapture(NVDispEvoPtr pDispEvo, NvU32 head, NvBool enable)
 {
-    NVDispEvoPtr pDispEvo = dataPtr;
-    NvU32 notifiedHead = ((dataU32 >> 8) & 0xff);
-    NvU32 notifiedRgSem = (dataU32 & 0xff);
-    NvU32 apiHead;
-    NvU64 vblankTimestamp;
-    NVRgInterruptCallbackRec *pCallbackRec;
+    NvU32 *generation = &pDispEvo->rgCapture[head].generation;
+    const NvU32 current = __atomic_load_n(generation, __ATOMIC_RELAXED);
 
-    if (notifiedRgSem != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX) {
+    if ((current & 1U) == (enable ? 1U : 0U) ||
+        (enable && pDispEvo->rmRgInterruptCallbackHandle == 0)) {
+        return;
+    }
+    if (enable) {
+        /* Do not credit an interrupt with the sample left by the old mode. */
+        pDispEvo->rgCapture[head].lastGpuTimeNs =
+            ReadRgTimestamp(pDispEvo->pDevEvo, head);
+    }
+    __atomic_add_fetch(generation, 1, __ATOMIC_ACQ_REL);
+}
+
+/*
+ * dataU32 of the deferred work: head in bits 31:28, the low four bits of the
+ * capture generation in bits 27:24 and the ring sequence number in 23:0.
+ * An item still queued after eight disable/enable cycles would pass the
+ * generation check; the slot sequence and lastGpuTimeNs checks then report
+ * it as an unmeasured vblank, so the worst case is one extra vblank count.
+ */
+#define RG_SAMPLE_SEQ_BITS   24
+#define RG_SAMPLE_SEQ_MASK   0x00ffffffU
+/* Set in a ring slot's seq while a writer owns it. */
+#define RG_SAMPLE_BUSY       0x80000000U
+#define RG_SAMPLE_GEN_SHIFT  24
+#define RG_SAMPLE_GEN_MASK   0xfU
+#define RG_SAMPLE_HEAD_SHIFT 28
+
+static void RgVBlankDeferredWork(void *data, NvU32 dataU32)
+{
+    NVDispEvoPtr pDispEvo = data;
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 head = dataU32 >> RG_SAMPLE_HEAD_SHIFT;
+    const NvU32 queuedGen = (dataU32 >> RG_SAMPLE_GEN_SHIFT) & RG_SAMPLE_GEN_MASK;
+    const NvU32 seq = dataU32 & RG_SAMPLE_SEQ_MASK;
+    const NvS64 gpuCpuTimeDiff = pDevEvo->gpuCpuTimeDiff;
+    NvU32 generation, lineCount = 0, frameCount = 0;
+    NvBool countValid = NV_FALSE;
+    NvU64 gpuTimeNs = 0, countTimeNs = 0, cpuTimeNs;
+    NvU32 count = 0;
+    const struct NvKmsRgSample *slot;
+
+    if (head >= pDevEvo->numHeads) {
         return;
     }
 
-    // Find the apiHead that uses this hwHead
-    for (apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
-        if (nvGetPrimaryHwHead(pDispEvo, apiHead) == notifiedHead) {
-            // Check if there are any callbacks registered for this apiHead
-            if (!nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead])) {
-                break;
-            }
+    generation = __atomic_load_n(&pDispEvo->rgCapture[head].generation,
+                                 __ATOMIC_ACQUIRE);
+    if ((generation & RG_SAMPLE_GEN_MASK) != queuedGen) {
+        return;
+    }
+
+    /*
+     * Seqlock read. If the ring wrapped over this sample, the vblank still
+     * happened: report it without a timestamp so DRM keeps counting.
+     */
+    slot = &pDispEvo->rgCapture[head].samples[seq % NVKMS_RG_SAMPLE_RING_SIZE];
+    if ((__atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE) & RG_SAMPLE_SEQ_MASK) == seq) {
+        /* The interrupt can rewrite the slot concurrently; see the recheck. */
+        lineCount = __atomic_load_n(&slot->rgLineCount, __ATOMIC_RELAXED);
+        frameCount = __atomic_load_n(&slot->rgFrameCount, __ATOMIC_RELAXED);
+        countValid = __atomic_load_n(&slot->bRgCountValid, __ATOMIC_RELAXED);
+        countTimeNs = __atomic_load_n(&slot->rgCountTimeNs, __ATOMIC_RELAXED);
+        gpuTimeNs = __atomic_load_n(&slot->gpuTimeNs, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if ((__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) & RG_SAMPLE_SEQ_MASK) != seq) {
+            countValid = NV_FALSE;
+            gpuTimeNs = 0;
         }
     }
 
-    if (apiHead >= NVKMS_MAX_HEADS_PER_DISP) {
-        return;
+    /*
+     * A sample not newer than the last one delivered (or than the one left
+     * before capture was enabled) was serviced before its semaphore write
+     * landed, or was raised by the old mode. Its time does not belong to this
+     * interrupt; count the interrupt without one, as an unmeasured vblank.
+     */
+    if (gpuTimeNs != 0) {
+        if (gpuTimeNs <= pDispEvo->rgCapture[head].lastGpuTimeNs) {
+            gpuTimeNs = 0;
+            countValid = NV_FALSE;
+        } else {
+            pDispEvo->rgCapture[head].lastGpuTimeNs = gpuTimeNs;
+        }
+    }
+    cpuTimeNs = gpuTimeNs && gpuCpuTimeDiff ? gpuTimeNs - gpuCpuTimeDiff : 0;
+    if (gpuTimeNs != 0 && countValid) {
+        const NVHwModeTimingsEvo *timings = &pDispEvo->headState[head].timings;
+        const NvU64 activeNs = timings->pixelClockHz == 0 ? 0 :
+            ((NvU64)(timings->rasterBlankStart.y - timings->rasterBlankEnd.y) *
+             timings->rasterSize.x * 1000000000ULL) / timings->pixelClockHz;
+
+        /*
+         * The counters are read when the interrupt is serviced, which is
+         * normally within the active region that follows the sampled first
+         * active line. A late interrupt serviced in the next blank cannot tell
+         * which frame it sampled, so report no identity for it. The DMA slot
+         * is read after the counters: unless the counter read falls within
+         * one active region after the sampled first active line, the slot
+         * held another frame (the next one, or a write that had not landed),
+         * and the counters do not identify this timestamp.
+         */
+        if (lineCount > timings->rasterBlankEnd.y &&
+            lineCount < timings->rasterBlankStart.y &&
+            countTimeNs >= gpuTimeNs && countTimeNs - gpuTimeNs < activeNs) {
+            count = (frameCount & 0xffffU) + 1;
+        }
     }
 
-    // Call ALL registered callbacks for this apiHead
-    vblankTimestamp = GetVblankTimestamp(pDispEvo, apiHead);
-    nvListForEachEntry(pCallbackRec, &pDispEvo->rgInterruptCallbackList[apiHead],
-                       rgInterruptCallbackListEntry) {
-        pCallbackRec->pCallback(pCallbackRec->param, vblankTimestamp);
+    for (NvU32 apiHead = 0; apiHead < NVKMS_MAX_HEADS_PER_DISP; apiHead++) {
+        NVRgInterruptCallbackRec *callback;
+
+        if (nvGetPrimaryHwHead(pDispEvo, apiHead) != head) {
+            continue;
+        }
+        nvListForEachEntry(callback, &pDispEvo->rgInterruptCallbackList[apiHead],
+                           rgInterruptCallbackListEntry) {
+            callback->pCallback(callback->param, cpuTimeNs, gpuTimeNs, count);
+        }
+        break;
     }
 }
 
 static void RgVBlankCallback(void *arg, void *pEventDataVoid,
                              NvU32 hEvent, NvU32 Data, NV_STATUS Status)
 {
-    NVC370_RG_SEM_NOTIFICATION_PARAMS *params =
-        (NVC370_RG_SEM_NOTIFICATION_PARAMS *) pEventDataVoid;
-    NvU32 rgSemData = (((params->headId & 0xff) << 8) | (params->rgSemId & 0xff));
+    NVDispEvoPtr pDispEvo = arg;
+    const NVC370_RG_SEM_NOTIFICATION_PARAMS *params = pEventDataVoid;
+    const NvU32 head = params->headId;
+    NvU32 generation, seq, published;
+    struct NvKmsRgSample *slot;
+
+    if (params->rgSemId != NVKMS_VBLANK_INTR_SEMAPHORE_INDEX ||
+        head >= pDispEvo->pDevEvo->numHeads) {
+        return;
+    }
+    generation = __atomic_load_n(&pDispEvo->rgCapture[head].generation,
+                                  __ATOMIC_ACQUIRE);
+    if (!(generation & 1U)) {
+        return;
+    }
+
+    /*
+     * RM normally serializes this callback per display under its
+     * lowLatencyLock, but its RC watchdog services RG interrupts without it,
+     * so allocate the sequence atomically. Zero marks a slot never written.
+     */
+    do {
+        seq = __atomic_add_fetch(&pDispEvo->rgCapture[head].sampleSeq, 1,
+                                 __ATOMIC_RELAXED) & RG_SAMPLE_SEQ_MASK;
+    } while (seq == 0);
+
+    /*
+     * Claim the slot only from an older publication. A writer that finds it
+     * being written, or already holding a newer sample, leaves it alone
+     * rather than wait in interrupt context; its deferred work then finds
+     * another seq and reports the vblank without a timestamp.
+     */
+    slot = &pDispEvo->rgCapture[head].samples[seq % NVKMS_RG_SAMPLE_RING_SIZE];
+    published = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+    if (!(published & RG_SAMPLE_BUSY) &&
+        (published == 0 ||
+         (NvS32)((seq - published) << (32 - RG_SAMPLE_SEQ_BITS)) > 0) &&
+        __atomic_compare_exchange_n(&slot->seq, &published, RG_SAMPLE_BUSY,
+                                    NV_FALSE, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&slot->rgLineCount, params->rgLineCount, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->rgFrameCount, params->rgFrameCount, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->bRgCountValid, params->bRgCountValid, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->rgCountTimeNs, params->rgCountTimeNs, __ATOMIC_RELAXED);
+        /* The DMA slot is rewritten every frame; read it before deferring. */
+        __atomic_store_n(&slot->gpuTimeNs, ReadRgTimestamp(pDispEvo->pDevEvo, head),
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
+    }
 
     (void) nvkms_alloc_timer_with_ref_ptr(
-        RgVBlankDeferredWork, /* callback */
-        arg,                  /* argument (ref_ptr to a NVVBlankIntrCallbackRec) */
-        rgSemData,            /* dataU32 */
-        0);                   /* timeout: schedule the work immediately */
+        RgVBlankDeferredWork,
+        pDispEvo->ref_ptr,
+        (head << RG_SAMPLE_HEAD_SHIFT) |
+            ((generation & RG_SAMPLE_GEN_MASK) << RG_SAMPLE_GEN_SHIFT) | seq,
+        0);
 }
 
 /*!
@@ -5474,16 +5592,20 @@ NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
     handle = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
 
     /*
-     * Register one callback for all heads
-     * Use pDispEvo->ref_ptr (all apiHeads share the same ref_ptr to pDispEvo)
+     * RgVBlankCallback runs from RM's interrupt path and reads the RG DMA
+     * timestamp before the next frame overwrites it, so it takes pDispEvo
+     * rather than a ref_ptr. This adds no lifetime requirement: RM already
+     * dereferences rgInterruptEventCallback, embedded in pDispEvo, from the
+     * same path, so pDispEvo must outlive the RM event either way.
+     * nvFreeCoreChannelEvo() unregisters this callback before freeing the
+     * RG DMA, and deferred work still goes through pDispEvo->ref_ptr.
      */
-    if (!nvRmRegisterCallback(pDevEvo,
-                              &pDispEvo->rgInterruptEventCallback,
-                              pDispEvo->ref_ptr,
-                              pDevEvo->displayHandle,
-                              handle,
-                              RgVBlankCallback,
-                              NVC370_NOTIFIERS_RG_SEM_NOTIFICATION)) {
+    if (!RegisterKernelCallback(&pDispEvo->rgInterruptEventCallback,
+                                pDispEvo,
+                                pDevEvo->displayHandle,
+                                handle,
+                                RgVBlankCallback,
+                                NVC370_NOTIFIERS_RG_SEM_NOTIFICATION)) {
         nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
                      "Failed to register RM callback");
         nvFreeUnixRmHandle(&pDevEvo->handleAllocator, handle);
@@ -5523,6 +5645,10 @@ void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo)
     NvU32 ret;
     NvU32 handle;
     NVC370_CTRL_EVENT_SET_NOTIFICATION_PARAMS params = { 0 };
+
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        nvRmSetRgCapture(pDispEvo, head, FALSE);
+    }
 
     /* Check if already unregistered */
     if (pDispEvo->rmRgInterruptCallbackHandle == 0) {

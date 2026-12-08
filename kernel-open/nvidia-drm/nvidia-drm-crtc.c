@@ -3281,7 +3281,8 @@ failed:
     return ERR_PTR(ret);
 }
 
-static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
+static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2,
+                                        NvU64 gpuTimeNs, NvU32 rasterCount)
 {
     struct nv_drm_crtc *nv_crtc = (void*)(NvUPtr)param1;
     struct drm_crtc *crtc = &nv_crtc->base;
