@@ -3286,9 +3286,15 @@ ApplyProposedModeSetStateOneApiHeadPreUpdate(
 
     /*
      * If nothing changed about this head's configuration, then there
-     * is nothing to do.
+     * is nothing to do, except re-arming its RG semaphore vblank interrupt:
+     * nvSetDispModeEvo() disables it on every head before the modeset.
      */
     if (!pProposedApiHead->changed) {
+        if (nvApiHeadIsActive(pDispEvo, apiHead)) {
+            EnableVBlankRgSemaphoreInterruptOneApiHead(
+                pDispEvo, apiHead, nvGetPrimaryHwHead(pDispEvo, apiHead),
+                updateState);
+        }
         return;
     }
 
