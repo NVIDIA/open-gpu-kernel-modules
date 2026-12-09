@@ -136,6 +136,7 @@ void nvRmRemoveVBlankCallback(const NVDispEvoRec *pDispEvo,
 
 NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
 void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+void nvRmSetRgCapture(NVDispEvoPtr pDispEvo, NvU32 head, NvBool enable);
 
 void nvRmMuxInit(NVDevEvoPtr pDevEvo);
 NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state);

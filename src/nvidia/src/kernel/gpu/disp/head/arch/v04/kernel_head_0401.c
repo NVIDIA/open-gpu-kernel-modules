@@ -38,6 +38,7 @@
 #include "ctrl/ctrlc370/ctrlc370event.h"
 #include "gpu/disp/kern_disp.h"
 #include "gpu/disp/head/kernel_head.h"
+#include "gpu/timer/objtmr.h"
 
 void
 kheadReadPendingRgSemIntr_v04_01
@@ -91,6 +92,14 @@ kheadHandleRgSemIntr_v04_01
 
             params.headId   = pKernelHead->PublicId;
             params.rgSemId  = rgSemIndex;
+
+            params.bRgCountValid =
+                (tmrGetCurrentTimeEx(GPU_GET_TIMER(pGpu),
+                                     &params.rgCountTimeNs,
+                                     pThreadState) == NV_OK) &&
+                (kdispReadRgLineCountAndFrameCount_HAL(pGpu, pKernelDisplay,
+                     pKernelHead->PublicId, &params.rgLineCount,
+                     &params.rgFrameCount) == NV_OK);
 
             kdispNotifyEvent(pGpu, pKernelDisplay, NVC370_NOTIFIERS_RG_SEM_NOTIFICATION, &params, sizeof(params), 0, 0);
         }

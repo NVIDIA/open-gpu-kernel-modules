@@ -39,10 +39,23 @@
 *   This parameter indicates the ID of head on which we received interrupt
 * RgSemId
 *   This parameter indicates the RG Semaphore Index for given head
+* rgLineCount, rgFrameCount
+*   The head's RG line and frame counters, read while servicing the
+*   interrupt. Valid only when bRgCountValid is NV_TRUE.
+* bRgCountValid
+*   NV_TRUE if rgLineCount and rgFrameCount were read successfully.
+* rgCountTimeNs
+*   RM timer time in nanoseconds (PTIMER on discrete GPUs) taken just before
+*   the counters were read, so a client can tell which frame they belong
+*   to. Valid only when bRgCountValid is NV_TRUE.
 */
 typedef struct NVC370_RG_SEM_NOTIFICATION_PARAMS {
     NvU32 headId;
     NvU32 rgSemId;
+    NvU32 rgLineCount;
+    NvU32 rgFrameCount;
+    NvBool bRgCountValid;
+    NV_DECLARE_ALIGNED(NvU64 rgCountTimeNs, 8);
 } NVC370_RG_SEM_NOTIFICATION_PARAMS;
 
 /* NVC370_SUBDEVICE_XX event-related control commands and parameters */

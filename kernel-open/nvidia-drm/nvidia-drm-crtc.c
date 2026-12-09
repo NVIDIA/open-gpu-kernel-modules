@@ -32,6 +32,7 @@
 #include "nvidia-drm-utils.h"
 #include "nvidia-drm-fb.h"
 #include "nvidia-drm-format.h"
+#include "nvidia-drm-modeset.h"
 #include "nv_drm_common_ioctl.h"
 
 #if defined(NV_DRM_HAS_COLOROP)
@@ -41,6 +42,8 @@
 
 #include "nvmisc.h"
 #include "nv_common_utils.h"
+
+#include <linux/timekeeping.h>
 
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_plane_helper.h>
@@ -2439,10 +2442,24 @@ static const struct drm_plane_helper_funcs nv_plane_helper_funcs = {
     .atomic_check   = nv_drm_plane_atomic_check,
 };
 
+static void nv_drm_vblank_disable_fn(void *t);
+
 static void nv_drm_crtc_destroy(struct drm_crtc *crtc)
 {
     struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 
+    /*
+     * Release any held flip and stop its timeout before freeing the CRTC.
+     * The RG callback is unregistered from the vblank worker, which may not
+     * have run yet; unregister here so it cannot run on a freed CRTC.
+     */
+    if (nv_drm_vblank_module_param) {
+        nv_drm_set_flip_vblank_stopped(nv_crtc, true);
+        cancel_delayed_work_sync(&nv_crtc->flip_vblank_timeout);
+        if (nv_crtc->vblankIntrCallback != NULL) {
+            nv_drm_vblank_disable_fn(nv_crtc);
+        }
+    }
     drm_crtc_cleanup(crtc);
 
     nv_drm_free(nv_crtc);
@@ -3279,28 +3296,71 @@ failed:
     return ERR_PTR(ret);
 }
 
-static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2)
+static void nv_drm_crtc_vblank_callback(NvU64 param1, NvU64 param2,
+                                        NvU64 gpuTimeNs, NvU32 rasterCount)
 {
     struct nv_drm_crtc *nv_crtc = (void*)(NvUPtr)param1;
     struct drm_crtc *crtc = &nv_crtc->base;
     struct drm_device *dev = crtc->dev;
     unsigned long irqflags;
+    ktime_t time = 0;
 
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
-
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
-    /* Store the timestamp passed from NvKms */
-    nv_crtc->last_vblank_time = param2;
+    if (param2 != 0) {
+        s64 mono_before, raw_now, mono_after, offset;
+        ktime_t accounted;
+
+        /* NVKMS correlates GPU time with MONOTONIC_RAW, not DRM's clock. */
+        mono_before = ktime_to_ns(ktime_get());
+        raw_now = ktime_to_ns(ktime_get_raw());
+        mono_after = ktime_to_ns(ktime_get());
+        offset = mono_before + (mono_after - mono_before) / 2 - raw_now;
+        time = (s64)param2 + offset;
+        drm_crtc_vblank_count_and_time(crtc, &accounted);
+        if (time <= accounted) {
+            /* A prior unmeasured IRQ may have used a later CPU timestamp. */
+            time = 0;
+        }
+        nv_crtc->last_vblank_time = time;
+    } else {
+        nv_crtc->last_vblank_time = 0;
+    }
 #endif
 
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
-    drm_handle_vblank(crtc->dev, drm_crtc_index(crtc));
+    if (!drm_handle_vblank(dev, drm_crtc_index(crtc))) {
+        time = 0;
+    }
 
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
     /* Mark that a vblank interrupt has fired */
     nv_crtc->vblank_intr_fired = true;
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    if (time != 0) {
+        ktime_t accounted;
+
+        /*
+         * DRM ignores the driver's timestamp when drm.timestamp_precision_usec
+         * is 0; only a time DRM accounted measures this vblank.
+         */
+        drm_crtc_vblank_count_and_time(crtc, &accounted);
+        if (accounted != time) {
+            time = 0;
+        }
+    }
+#endif
+    if (time != 0) {
+        nv_crtc->unmeasured_vblanks = 0;
+    } else if (nv_crtc->unmeasured_vblanks < U32_MAX) {
+        nv_crtc->unmeasured_vblanks++;
+    }
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+
+    if (time != 0) {
+        nv_drm_record_scanout(nv_crtc, gpuTimeNs, time, rasterCount);
+    }
 }
 
 static void nv_drm_vblank_enable_fn(void *t)
@@ -3314,6 +3374,8 @@ static void nv_drm_vblank_enable_fn(void *t)
 
     /* Clear timestamp and mark as not fired until first real vblank arrives */
     spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+    /* Do not hold flips until DRM has accounted a measured vblank. */
+    nv_crtc->unmeasured_vblanks = 2;
 #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
     nv_crtc->last_vblank_time = 0;
 #endif
@@ -3321,9 +3383,14 @@ static void nv_drm_vblank_enable_fn(void *t)
     spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 
     if (nv_crtc->vblankIntrCallback == NULL) {
-        nv_crtc->vblankIntrCallback =
+        WRITE_ONCE(nv_crtc->vblankIntrCallback,
             nvKms->registerVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
-                nv_drm_crtc_vblank_callback, (NvU64)(NvUPtr)nv_crtc);
+                nv_drm_crtc_vblank_callback, (NvU64)(NvUPtr)nv_crtc));
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+        if (nv_crtc->vblankIntrCallback != NULL) {
+            WRITE_ONCE(nv_crtc->hold_capable, true);
+        }
+#endif
     }
 
     mutex_unlock(&nv_crtc->vblank_q_lock);
@@ -3339,9 +3406,12 @@ static void nv_drm_vblank_disable_fn(void *t)
     mutex_lock(&nv_crtc->vblank_q_lock);
 
     if (nv_crtc->vblankIntrCallback != NULL) {
+        struct NvKmsKapiVblankIntrCallback *callback = nv_crtc->vblankIntrCallback;
+
+        WRITE_ONCE(nv_crtc->vblankIntrCallback, NULL);
         nvKms->unregisterVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
-            nv_crtc->vblankIntrCallback);
-        nv_crtc->vblankIntrCallback = NULL;
+            callback);
+        nv_drm_complete_held_flip(nv_crtc);
     }
 
     /* Clear timestamp and flag when callback is actually unregistered */
@@ -3385,6 +3455,7 @@ static struct drm_crtc *__nv_drm_crtc_create(struct nv_drm_device *nv_dev,
     nv_crtc->last_vblank_time = 0;
 #endif
     INIT_LIST_HEAD(&nv_crtc->flip_list);
+    INIT_DELAYED_WORK(&nv_crtc->flip_vblank_timeout, nv_drm_flip_vblank_timeout);
     spin_lock_init(&nv_crtc->flip_list_lock);
     mutex_init(&nv_crtc->vblank_q_lock);
     nv_crtc->modeset_permission_filep = NULL;

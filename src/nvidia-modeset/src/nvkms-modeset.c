@@ -119,7 +119,8 @@ GetColorFormatAndColorRange(
 
 static void DisableVBlankRgSemaphoreInterrupt(NVDispEvoPtr pDispEvo,
                                               NvU32 apiHead,
-                                              NVEvoUpdateState *pUpdateState);
+                                              NVEvoUpdateState *pUpdateState,
+                                              NvBool stopCapture);
 
 static void
 ClearProposedModeSetHwState(const NVDevEvoRec *pDevEvo,
@@ -2473,6 +2474,14 @@ KickoffModesetUpdateState(
         }
     }
 
+    for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+        const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+
+        if (head != NV_INVALID_HEAD && pDispEvo->apiHeadState[apiHead].rgSemaInfo.configured) {
+            nvRmSetRgCapture(pDispEvo, head, TRUE);
+        }
+    }
+
     nvDoIMPUpdateEvo(pDispEvo,
                      &modesetUpdateState->updateState);
 
@@ -2840,7 +2849,8 @@ ApplyProposedModeSetStateOneApiHeadShutDown(
      * DMA is managed separately and persists across modesets.
      */
     DisableVBlankRgSemaphoreInterrupt(pDispEvo, apiHead,
-                                     &pWorkArea->modesetUpdateState.updateState);
+                                     &pWorkArea->modesetUpdateState.updateState,
+                                     TRUE);
 
     nvDisable3DVisionAegis(pDpyEvo);
 
@@ -3033,73 +3043,6 @@ ApplyProposedModeSetHwStateOneHeadPreUpdate(
     nvHdmiFrlSetConfig(pDispEvo, head);
 }
 
-/*!
- * Calculate time offset from RG semaphore trigger line to first active line.
- *
- * DRM core expects vblank timestamps to correspond to the "physical top
- * of the display", which is the first active/visible scan line appears
- * (See the comment in drm_vblank.c). This calculation determines the time
- * difference between when the RG semaphore triggers a vblank interrupt
- * and when the first active/visible scan line appears.
- *
- * @param[in] pDispEvo      Display EVO pointer
- * @param[in] apiHead       API head number
- * @param[in] rgTriggerLine Raster line where RG semaphore triggers interrupt
- */
-static void CalculateRgTriggerToActiveLineOffset(NVDispEvoPtr pDispEvo,
-                                                 NvU32 apiHead,
-                                                 NvU16 rgTriggerLine)
-{
-    NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
-    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, apiHead);
-    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-    const NVHwModeTimingsEvo *pTimings = &pHeadState->timings;
-    NvU32 linesToFirstActive = 0;
-    NvU32 firstActiveLine = pTimings->rasterBlankEnd.y + 1;
-    NvU64 lineTimeNs = 0;
-
-    pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs = 0;
-
-    /*
-     * Timing must be valid at this point - this function is only called
-     * during modeset (after timing validation) or registration (when head
-     * is active with valid timing).
-     */
-    nvAssert(pTimings->pixelClockHz != 0 && pTimings->rasterSize.x != 0);
-
-    /* rgTriggerLine must be in blanking region. */
-    nvAssert(rgTriggerLine <= pTimings->rasterBlankEnd.y ||
-             (rgTriggerLine >= pTimings->rasterBlankStart.y && rgTriggerLine < pTimings->rasterSize.y));
-
-    // Calculate number of lines from RG trigger line to first active line
-    if (rgTriggerLine <= pTimings->rasterBlankEnd.y) {
-        // Trigger line is in vsync or vertical back porch (0 to rasterBlankEnd.y)
-        linesToFirstActive = firstActiveLine - rgTriggerLine;
-    } else if (rgTriggerLine >= pTimings->rasterBlankStart.y && rgTriggerLine < pTimings->rasterSize.y) {
-        // Trigger line is in vertical front porch (rasterBlankStart.y to rasterSize.y - 1)
-        linesToFirstActive = (pTimings->rasterSize.y - rgTriggerLine) + firstActiveLine;
-    }
-
-    /*
-     * Calculate time per line in nanoseconds:
-     *   lineTimeNs = (horizontal_pixels * 1,000,000,000) / pixel_clock_hz
-     *
-     * Overflow safety: rasterSize.x (NvU16 max 65535) * 1 billion = ~65 trillion,
-     * which fits easily in NvU64 (max ~18 quintillion).
-     *
-     * Precision: Integer division truncation is sub-nanosecond per line.
-     * Example for 8K@60Hz (rasterSize.x=8200, pixelClock=2376000000 Hz):
-     * 8200 * 1e9 / 2.376e9 = 3451.178 ns, truncated to 3451 ns (error
-     * ~0.18 ns/line). Accumulated over vertical blanking lines (~45-180),
-     * total error is tens of nanoseconds - negligible for vblank timestamp
-     * purposes.
-     */
-    lineTimeNs = ((NvU64)pTimings->rasterSize.x * 1000000000ULL) / pTimings->pixelClockHz;
-
-    // Calculate total offset in nanoseconds
-    pApiHeadState->rgSemaInfo.triggerToActiveOffsetNs = (NvU64)linesToFirstActive * lineTimeNs;
-}
-
 static void SetupVBlankRgSemaphoreForApiHead(
     NVDispEvoPtr pDispEvo,
     NvU32 apiHead,
@@ -3111,7 +3054,7 @@ static void SetupVBlankRgSemaphoreForApiHead(
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
     NVEvoDmaPtr pDma = &pDevEvo->rgSemaDma[head].dma;
     NVSurfaceDescriptor *pSurfaceDesc = NULL;
-    NvU16 rasterLine = pHeadState->timings.rasterBlankStart.y;
+    NvU16 rasterLine = pHeadState->timings.rasterBlankEnd.y + 1;
 
     /* Check if already configured */
     if (pApiHeadState->rgSemaInfo.configured) {
@@ -3128,9 +3071,6 @@ static void SetupVBlankRgSemaphoreForApiHead(
     nvAssert(pDma->memoryHandle != 0);
 
     pSurfaceDesc = &pDma->surfaceDesc;
-
-    /* Calculate time offset to adjust timestamp to first active raster line */
-    CalculateRgTriggerToActiveLineOffset(pDispEvo, apiHead, rasterLine);
 
     /* Update GPU-CPU time difference for accurate timestamp conversion */
     nvUpdateGpuCpuTimeDiff(pDevEvo);
@@ -3149,7 +3089,8 @@ static void SetupVBlankRgSemaphoreForApiHead(
 
 static void DisableVBlankRgSemaphoreInterrupt(NVDispEvoPtr pDispEvo,
                                               NvU32 apiHead,
-                                              NVEvoUpdateState *pUpdateState)
+                                              NVEvoUpdateState *pUpdateState,
+                                              NvBool stopCapture)
 {
     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     NVDispApiHeadStateEvoRec *pApiHeadState = &pDispEvo->apiHeadState[apiHead];
@@ -3169,6 +3110,10 @@ static void DisableVBlankRgSemaphoreInterrupt(NVDispEvoPtr pDispEvo,
     if (head == NV_INVALID_HEAD) {
         pApiHeadState->rgSemaInfo.configured = FALSE;
         return;
+    }
+
+    if (stopCapture) {
+        nvRmSetRgCapture(pDispEvo, head, FALSE);
     }
 
     /*
@@ -3202,7 +3147,9 @@ static void DisableVBlankRgSemaphoreInterrupt(NVDispEvoPtr pDispEvo,
     pApiHeadState->rgSemaInfo.configured = FALSE;
 }
 
-static void DisableVBlankRgSemaphoreInterruptsForModeset(const NVDevEvoRec *pDevEvo)
+static void DisableVBlankRgSemaphoreInterruptsForModeset(
+    const NVDevEvoRec *pDevEvo,
+    const NVProposedModeSetHwState *pProposed)
 {
     NvU32 dispIndex;
     NVDispEvoPtr pDispEvo;
@@ -3211,7 +3158,14 @@ static void DisableVBlankRgSemaphoreInterruptsForModeset(const NVDevEvoRec *pDev
         NVEvoUpdateState updateState = { };
 
         for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
-            DisableVBlankRgSemaphoreInterrupt(pDispEvo, apiHead, &updateState);
+            /*
+             * A head the modeset leaves unchanged keeps its hardware head and
+             * timings and is re-armed in the same update, so keep capturing:
+             * samples already queued for it are still valid.
+             */
+            DisableVBlankRgSemaphoreInterrupt(
+                pDispEvo, apiHead, &updateState,
+                pProposed->disp[dispIndex].apiHead[apiHead].changed);
         }
 
         if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
@@ -3286,9 +3240,15 @@ ApplyProposedModeSetStateOneApiHeadPreUpdate(
 
     /*
      * If nothing changed about this head's configuration, then there
-     * is nothing to do.
+     * is nothing to do, except re-arming its RG semaphore vblank interrupt:
+     * nvSetDispModeEvo() disables it on every head before the modeset.
      */
     if (!pProposedApiHead->changed) {
+        if (nvApiHeadIsActive(pDispEvo, apiHead)) {
+            EnableVBlankRgSemaphoreInterruptOneApiHead(
+                pDispEvo, apiHead, nvGetPrimaryHwHead(pDispEvo, apiHead),
+                updateState);
+        }
         return;
     }
 
@@ -4424,7 +4384,7 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
 
     DisableVBlankCallbacks(pDevEvo);
 
-    DisableVBlankRgSemaphoreInterruptsForModeset(pDevEvo);
+    DisableVBlankRgSemaphoreInterruptsForModeset(pDevEvo, pProposed);
 
     nvEvoLockStatePreModeset(pDevEvo);
 
@@ -4647,6 +4607,7 @@ nvApiHeadRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
             NVEvoUpdateState updateState = { };
 
             SetupVBlankRgSemaphoreForApiHead(pDispEvo, apiHead, head, &updateState);
+            nvRmSetRgCapture(pDispEvo, head, TRUE);
 
             if (!nvIsUpdateStateEmpty(pDispEvo->pDevEvo, &updateState)) {
                 nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE);
@@ -4673,7 +4634,7 @@ void nvApiHeadUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
         NvU32 i;
         NvBool isLastCallback = TRUE;
 
-        DisableVBlankRgSemaphoreInterrupt(pDispEvo, apiHead, NULL);
+        DisableVBlankRgSemaphoreInterrupt(pDispEvo, apiHead, NULL, TRUE);
 
         /*
          * Check if there are any remaining callbacks on other heads.

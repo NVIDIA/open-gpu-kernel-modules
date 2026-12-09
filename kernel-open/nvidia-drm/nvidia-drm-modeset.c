@@ -47,12 +47,29 @@
 #include <linux/host1x-next.h>
 #endif
 
+#include <linux/delay.h>
 #include <linux/dma-fence.h>
+#include <linux/log2.h>
+#include <linux/math64.h>
+
+/*
+ * A hold that starts before its latch is visible re-reads the latch this many
+ * times, sleeping 250-500 us between reads (about 2-4 ms in total, whatever
+ * CONFIG_HZ is), before only the first-active samples and the hold timeout
+ * can end it.
+ */
+#define NV_DRM_LATCH_POLLS          8
+#define NV_DRM_LATCH_POLL_MIN_US    250
+#define NV_DRM_LATCH_POLL_MAX_US    500
+/* Consecutive late holds before holds stop on a CRTC. */
+#define NV_DRM_LATE_HOLDS_TO_DISABLE 3
 
 struct nv_drm_atomic_state {
     struct NvKmsKapiRequestedModeSetConfig config;
     nv_drm_atomic_state_base_t base;
 };
+
+static void nv_drm_drain_flip_vblank(struct nv_drm_crtc *nv_crtc);
 
 static inline struct nv_drm_atomic_state *to_nv_atomic_state(
     nv_drm_atomic_state_base_t *state)
@@ -375,6 +392,60 @@ static int __nv_drm_get_syncpt_data(
     return 0;
 }
 
+/*
+ * Pick the layer whose window latch times this flip: the lowest requested
+ * non-cursor plane that scans out on @crtc both before and after the commit.
+ * Layers updated by one commit latch on the same frame, so the primary is
+ * chosen when present and an overlay-only commit is timed by its overlay.
+ */
+static struct drm_plane *nv_drm_flip_timed_plane(
+    struct drm_crtc *crtc,
+    nv_drm_atomic_state_base_t *state,
+    const struct nv_drm_crtc_state *nv_crtc_state)
+{
+    const struct drm_plane_state *old_plane_state, *new_plane_state;
+    struct drm_plane *timed = NULL;
+    struct drm_plane *plane;
+    int i;
+
+    for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
+        if (plane->type == DRM_PLANE_TYPE_CURSOR ||
+            !(nv_crtc_state->requested_planes & BIT(drm_plane_index(plane))) ||
+            old_plane_state->crtc != crtc || new_plane_state->crtc != crtc ||
+            old_plane_state->fb == NULL || new_plane_state->fb == NULL) {
+            continue;
+        }
+        if (timed == NULL ||
+            to_nv_plane(plane)->layer_idx < to_nv_plane(timed)->layer_idx) {
+            timed = plane;
+        }
+    }
+    return timed;
+}
+
+/*
+ * Whether @req can make ApplyModeSetConfig() take its modeset route, which
+ * reprograms every head in the request. Mirrors that function's decision.
+ */
+static bool nv_drm_head_may_modeset(const struct nv_drm_device *nv_dev,
+                                    const struct NvKmsKapiHeadRequestedConfig *req)
+{
+    if (req->flags.activeChanged ||
+        req->flags.displaysChanged ||
+        req->flags.modeChanged ||
+        req->flags.colorFormatChanged ||
+        req->flags.colorBpcChanged) {
+        return true;
+    }
+    return !nv_dev->supportsFlipSynchronizedInfoframes &&
+           (req->flags.hdrInfoFrameChanged ||
+            req->flags.colorimetryChanged ||
+            req->flags.hdmiVsifMetadataChanged ||
+            req->flags.allmModeChanged ||
+            (req->modeSetConfig.allmMode == NVKMS_ALLM_MODE_ENABLED_DYNAMIC &&
+             req->flags.vrrEnabledChanged));
+}
+
 /**
  * nv_drm_atomic_commit - validate/commit modeset config
  * @dev: DRM device
@@ -410,6 +481,8 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
     struct NvKmsKapiModeSetReplyConfig reply_config = { };
     struct drm_crtc *crtc;
     struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+    bool may_modeset = false;
+    u32 vrr_changed_heads = 0;
     int i;
     int ret;
 
@@ -451,6 +524,13 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                 to_nv_crtc_state(new_crtc_state);
 
             if (nv_drm_vblank_module_param) {
+                const struct NvKmsKapiHeadRequestedConfig *req =
+                    &nv_new_crtc_state->req_config;
+
+                may_modeset |= nv_drm_head_may_modeset(nv_dev, req);
+                if (req->flags.vrrEnabledChanged) {
+                    vrr_changed_heads |= BIT(nv_crtc->head);
+                }
                 if (!old_crtc_state->active && new_crtc_state->active) {
                     drm_crtc_vblank_on(crtc);
                 }
@@ -465,12 +545,49 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
              * then defer flip object processing to flip event from hardware.
              */
             if (__will_generate_flip_event(crtc, old_crtc_state)) {
-                if (nv_drm_vblank_module_param && nv_new_crtc_state->nv_flip->event != NULL) {
-                    drm_crtc_vblank_get(crtc);
+                struct nv_drm_flip *flip = nv_new_crtc_state->nv_flip;
+
+                if (nv_drm_vblank_module_param && flip->event != NULL) {
+                    struct drm_plane *timed =
+                        nv_drm_flip_timed_plane(crtc, state, nv_new_crtc_state);
+                    const u32 layer = timed ? to_nv_plane(timed)->layer_idx : 0;
+                    const struct drm_display_mode *mode = &new_crtc_state->mode;
+
+                    flip->vblank_ref = drm_crtc_vblank_get(crtc) == 0;
+                    /*
+                     * Only flips submitted once the CRTC can hold are
+                     * tracked, so a blocking commit that skipped the pre-wait
+                     * because it could not hold never finds one held.
+                     */
+                    if (flip->vblank_ref && timed &&
+                        READ_ONCE(nv_crtc->hold_capable) &&
+                        !drm_atomic_crtc_needs_modeset(new_crtc_state) &&
+                        !nv_new_crtc_state->req_config
+                             .layerRequestedConfig[layer].config.tearing &&
+                        mode->clock > 0 && mode->htotal > 0 && mode->vtotal > 0) {
+                        u64 pixels = (u64)mode->htotal * mode->vtotal;
+
+                        if (mode->flags & DRM_MODE_FLAG_INTERLACE) {
+                            pixels /= 2;
+                        }
+                        if (mode->flags & DRM_MODE_FLAG_DBLSCAN) {
+                            pixels *= 2;
+                        }
+                        if (mode->vscan > 1) {
+                            pixels *= mode->vscan;
+                        }
+                        if (!nv_new_crtc_state->req_config.modeSetConfig.vrrEnabled) {
+                            flip->half_frame_ns = div_u64(pixels * NSEC_PER_MSEC,
+                                                           2U * mode->clock);
+                        }
+                        flip->latch_layer = layer;
+                        flip->submitted_at = ktime_get();
+                    }
                 }
 
                 nv_drm_crtc_enqueue_flip(nv_crtc,
-                                         nv_new_crtc_state->nv_flip);
+                                         nv_new_crtc_state->nv_flip,
+                                         nv_drm_vblank_module_param);
 
                 nv_new_crtc_state->nv_flip = NULL;
             }
@@ -503,6 +620,16 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
          nv_drm_write_combine_flush();
     }
 
+    if (may_modeset || vrr_changed_heads) {
+        for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+            struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+            if (may_modeset || (vrr_changed_heads & BIT(nv_crtc->head))) {
+                nv_drm_drain_flip_vblank(nv_crtc);
+            }
+        }
+    }
+
     if (!nvKms->applyModeSetConfig(nv_dev->pDevice,
                                    requested_config,
                                    &reply_config,
@@ -526,6 +653,9 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
 
     if (commit && nv_drm_vblank_module_param) {
         for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+            if (old_crtc_state->active != new_crtc_state->active) {
+                nv_drm_set_flip_vblank_stopped(to_nv_crtc(crtc), !new_crtc_state->active);
+            }
             if (old_crtc_state->active && !new_crtc_state->active) {
                 drm_crtc_vblank_off(crtc);
             }
@@ -564,6 +694,16 @@ int nv_drm_atomic_check(struct drm_device *dev,
 
     bool infoframe_changed;
     for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+        struct nv_drm_crtc_state *nv_state = to_nv_crtc_state(crtc_state);
+
+        /* Do not count plane states that this check adds for cursor retirement. */
+        if (nv_drm_vblank_module_param && !nv_state->requested_planes_checked) {
+            nv_state->requested_planes = 0;
+            for_each_new_plane_in_state(state, plane, plane_state, j) {
+                nv_state->requested_planes |= BIT(drm_plane_index(plane));
+            }
+            nv_state->requested_planes_checked = true;
+        }
 
         /*
          * Committing cursor surface change without any other plane change can
@@ -701,61 +841,700 @@ static void nv_drm_crtc_send_vblank_event(struct drm_crtc *crtc,
     drm_crtc_send_vblank_event(crtc, e);
 }
 
+/*
+ * Send a flip event for a recorded scanout sample rather than the current
+ * vblank. drm_crtc_send_vblank_event() only reports the latest accounted
+ * vblank, so fill the event like the fallback above does; only flip events
+ * come here, so DRM_EVENT_CRTC_SEQUENCE needs no handling.
+ */
+static void nv_drm_send_scanout_event(struct drm_crtc *crtc,
+                                      struct drm_pending_vblank_event *e,
+                                      const struct nv_drm_scanout_sample *sample)
+{
+    struct timespec64 stamp = ktime_to_timespec64(sample->time);
+
+    e->pipe = drm_crtc_index(crtc);
+    e->event.vbl.sequence = sample->seq;
+    e->event.vbl.tv_sec = stamp.tv_sec;
+    e->event.vbl.tv_usec = stamp.tv_nsec / NSEC_PER_USEC;
+#if NV_IS_EXPORT_SYMBOL_PRESENT_drm_send_event_timestamp_locked
+    drm_send_event_timestamp_locked(crtc->dev, &e->base, sample->time);
+#else
+    drm_send_event_locked(crtc->dev, &e->base);
+#endif
+}
+
+static void nv_drm_send_completed_flip(struct nv_drm_crtc *nv_crtc,
+                                       struct nv_drm_flip *flip,
+                                       const struct nv_drm_scanout_sample *sample)
+{
+    struct nv_drm_flip *deferred, *next;
+    struct drm_crtc *crtc = &nv_crtc->base;
+
+    if (flip->event != NULL) {
+        if (sample) {
+            nv_drm_send_scanout_event(crtc, flip->event, sample);
+        } else {
+            nv_drm_crtc_send_vblank_event(crtc, flip->event);
+        }
+        if (flip->vblank_ref) {
+            drm_crtc_vblank_put(crtc);
+        }
+    }
+    list_for_each_entry_safe(deferred, next, &flip->deferred_flip_list, list_entry) {
+        if (deferred->event != NULL) {
+            nv_drm_crtc_send_vblank_event(crtc, deferred->event);
+            if (deferred->vblank_ref) {
+                drm_crtc_vblank_put(crtc);
+            }
+        }
+        list_del(&deferred->list_entry);
+        nv_drm_free(deferred);
+    }
+    nv_drm_free(flip);
+    /* Commits wait for held flips as well as for flip_list. */
+    wake_up_all(&to_nv_device(crtc->dev)->flip_event_wq);
+}
+
+/* Callers hold event_lock. */
+static struct nv_drm_flip *nv_drm_take_held_flip(struct nv_drm_crtc *nv_crtc)
+{
+    struct nv_drm_flip *flip = nv_crtc->held_flip;
+
+    nv_crtc->held_flip = NULL;
+    WRITE_ONCE(nv_crtc->held_awaits_latch, false);
+    cancel_delayed_work(&nv_crtc->flip_vblank_timeout);
+    return flip;
+}
+
+/* Callers hold event_lock. A follower must not publish ahead of this flip. */
+static void nv_drm_flush_held_flip(struct nv_drm_crtc *nv_crtc)
+{
+    struct nv_drm_flip *flip = nv_drm_take_held_flip(nv_crtc);
+
+    if (flip != NULL) {
+        nv_drm_send_completed_flip(nv_crtc, flip, NULL);
+    }
+}
+
+/*
+ * Whether a commit to @nv_crtc has to wait for an earlier flip, or fail with
+ * -EBUSY if nonblocking. Flips still in hardware block every commit, as
+ * before. A flip held for its scanout also blocks commits that program
+ * window layers, which could replace it before it is shown; a cursor-only
+ * commit proceeds and its event is ordered after the held flip. Dequeue and
+ * hold happen together under event_lock, so taking it closes the window
+ * between them.
+ */
+static bool nv_drm_crtc_flip_blocks(struct nv_drm_crtc *nv_crtc, bool cursor_only)
+{
+    struct drm_device *dev = nv_crtc->base.dev;
+    bool pending;
+
+    spin_lock(&dev->event_lock);
+    pending = !list_empty(&nv_crtc->flip_list) ||
+              (!cursor_only && nv_crtc->held_flip != NULL);
+    spin_unlock(&dev->event_lock);
+    return pending;
+}
+
+/* Whether this commit to @crtc programs no plane other than its cursor. */
+static bool nv_drm_commit_is_cursor_only(struct drm_crtc *crtc,
+                                         const struct drm_crtc_state *crtc_state,
+                                         nv_drm_atomic_state_base_t *state)
+{
+    const struct drm_plane_state *old_plane_state, *new_plane_state;
+    struct drm_plane *plane;
+    bool cursor = false;
+    int i;
+
+    /* A VRR toggle releases a held flip in nv_drm_atomic_apply_modeset_config(). */
+    if (drm_atomic_crtc_needs_modeset(crtc_state) ||
+        to_nv_crtc_state_const(crtc_state)->req_config.flags.vrrEnabledChanged) {
+        return false;
+    }
+    for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
+        if (old_plane_state->crtc != crtc && new_plane_state->crtc != crtc) {
+            continue;
+        }
+        if (plane->type != DRM_PLANE_TYPE_CURSOR) {
+            return false;
+        }
+        cursor = true;
+    }
+    return cursor;
+}
+
+/* May sleep; call without event_lock. */
+static bool nv_drm_read_flip_latch(struct nv_drm_crtc *nv_crtc, u32 layer, u64 *latch)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(nv_crtc->base.dev);
+
+    return nvKms->readFlipLatch(nv_dev->pDevice, nv_crtc->head, layer, latch);
+}
+
+/* Callers hold event_lock; apply a latch read for @layer to @flip. */
+static void nv_drm_set_flip_latch(const struct nv_drm_crtc *nv_crtc,
+                                  struct nv_drm_flip *flip, u32 layer,
+                                  bool tracked, u64 latch)
+{
+    if (flip->latch_layer != layer || flip->latch_gpu_time != 0) {
+        return;
+    }
+    if (!tracked) {
+        flip->latch_untracked = true;
+        return;
+    }
+    if (latch == 0) {
+        return;
+    }
+    if (flip->submitted_at != 0) {
+        const struct nv_drm_scanout_sample *ref = NULL;
+        unsigned int i;
+
+        for (i = 0; i < ARRAY_SIZE(nv_crtc->scanout); i++) {
+            const struct nv_drm_scanout_sample *s = &nv_crtc->scanout[i];
+
+            if (s->gpu_time == 0) {
+                continue;
+            }
+            /*
+             * This flip latches after it was submitted, so a scanout that
+             * began before submit cannot follow its latch.
+             */
+            if (s->gpu_time >= latch && s->time < flip->submitted_at) {
+                return;
+            }
+            if (!ref || s->gpu_time > ref->gpu_time) {
+                ref = s;
+            }
+        }
+        /*
+         * Ignore a stale FINISHED timestamp written into a reused 2-slot
+         * notifier (e.g. after an event-less flip) so polling continues until
+         * hardware writes BEGUN for this flip. With no sample to convert the
+         * latch against (history just reset), leave it to the next sample's
+         * poll, which records that sample first.
+         */
+        if (ref == NULL ||
+            ref->time + (s64)(latch - ref->gpu_time) <
+                flip->submitted_at - NSEC_PER_MSEC) {
+            return;
+        }
+    }
+    flip->latch_gpu_time = latch;
+}
+
+static const struct nv_drm_scanout_sample *nv_drm_match_latch(
+    const struct nv_drm_crtc *nv_crtc, const struct nv_drm_flip *flip, bool *wait)
+{
+    const struct nv_drm_scanout_sample *prev = NULL, *next = NULL;
+    const u64 latch_time = flip->latch_gpu_time;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(nv_crtc->scanout); i++) {
+        const struct nv_drm_scanout_sample *s = &nv_crtc->scanout[i];
+
+        if (s->gpu_time == latch_time) {
+            return s->time >= flip->submitted_at ? s : NULL;
+        }
+        if (s->gpu_time < latch_time) {
+            if (s->gpu_time != 0 && (!prev || s->gpu_time > prev->gpu_time)) {
+                prev = s;
+            }
+        } else if (!next || s->gpu_time < next->gpu_time) {
+            next = s;
+        }
+    }
+
+    /*
+     * Reject notifier samples that clearly predate the submitted flip. A flip
+     * into a head waiting in a VRR blank latches at kickoff, and projecting
+     * from a sample up to a frame old puts that tens of microseconds either
+     * side of submit; a leftover latch would be at least a frame older.
+     */
+    if (prev && prev->time + (s64)(latch_time - prev->gpu_time) <
+                flip->submitted_at - NSEC_PER_MSEC) {
+        return NULL;
+    }
+    if (!next) {
+        /*
+         * The latch is newer than every recorded scanout (or the history was
+         * just reset), so the first-active sample that shows this flip has
+         * not arrived yet. Keep waiting even when RM raster identity is
+         * unavailable (RM cannot read the RG counters, or the interrupt
+         * was serviced outside the active region).
+         */
+        *wait = true;
+        return NULL;
+    }
+    /*
+     * Without a sample before the latch, or with an evicted or lost sample
+     * between the two, next cannot be shown to be the first scanout after
+     * the latch. Adjacency is judged by RM's raster count alone: an
+     * unmeasured hardware frame between the two also advances it, while
+     * DRM's sequence only counts handled interrupts (this driver gives DRM
+     * no frame duration), so it is not a hardware frame identity.
+     */
+    if (!prev || !prev->raster_count || !next->raster_count ||
+        (u16)(next->raster_count - prev->raster_count) != 1) {
+        return NULL;
+    }
+    /* As for an exact match, a scanout that began before submit cannot show it. */
+    return next->time >= flip->submitted_at ? next : NULL;
+}
+
+static bool nv_drm_should_hold_flip(struct nv_drm_crtc *nv_crtc,
+                                    const struct nv_drm_flip *flip,
+                                    const struct nv_drm_scanout_sample **match)
+{
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+    struct drm_crtc *crtc = &nv_crtc->base;
+    struct drm_device *dev = crtc->dev;
+    unsigned long flags;
+    ktime_t stamp;
+    bool fired, measured;
+    u32 unmeasured;
+    bool wait = false;
+
+    if (!flip->submitted_at || nv_crtc->flip_vblank_stopped ||
+        nv_crtc->holds_disabled || !READ_ONCE(nv_crtc->vblankIntrCallback)) {
+        return false;
+    }
+
+    spin_lock_irqsave(&dev->vblank_time_lock, flags);
+    fired = nv_crtc->vblank_intr_fired;
+    measured = nv_crtc->last_vblank_time != 0;
+    unmeasured = nv_crtc->unmeasured_vblanks;
+    spin_unlock_irqrestore(&dev->vblank_time_lock, flags);
+    /*
+     * Latches are only polled at measured samples. Ride out an isolated
+     * unmeasured vblank, but do not hold after two in a row (e.g. GPU/CPU
+     * time correlation lost), since the hold would then only end by timeout.
+     * This counts RG notifications whose time DRM accounted, not DRM's
+     * sequence, which also advances on unmeasured interrupts.
+     */
+    if (!fired || unmeasured >= 2) {
+        return false;
+    }
+
+    nv_crtc->held_vblank_seq = drm_crtc_vblank_count_and_time(crtc, &stamp);
+    if (!flip->latch_untracked) {
+        /* Window completion precedes the latch; wait for a vblank that sees it. */
+        if (flip->latch_gpu_time == 0) {
+            return true;
+        }
+        *match = nv_drm_match_latch(nv_crtc, flip, &wait);
+        if (*match || wait) {
+            return wait;
+        }
+        /*
+         * A sample after the latch exists but cannot be shown to be the first
+         * one after it: complete with the latest accounted vblank once that is
+         * newer than submit.
+         */
+        return stamp < flip->submitted_at;
+    }
+
+    /*
+     * Without a latch, judge by the last vblank's age, which needs a measured
+     * stamp. An earlier refresh can be newer than submit if a flip missed its
+     * slot.
+     */
+    return measured && flip->half_frame_ns != 0 && stamp != 0 &&
+           (stamp < flip->submitted_at || ktime_get() - stamp >= flip->half_frame_ns);
+#else
+    return false;
+#endif
+}
+
+static bool nv_drm_has_deferred_flip_event(const struct nv_drm_flip *flip)
+{
+    const struct nv_drm_flip *deferred;
+
+    list_for_each_entry(deferred, &flip->deferred_flip_list, list_entry) {
+        if (deferred->event != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * __nv_drm_handle_flip_event - handle flip occurred event
  * @nv_crtc: crtc on which flip has been occurred
+ * @timeout: the event is synthesized by a timeout drain, not by hardware
  *
- * This handler dequeues the first nv_drm_flip from the crtc's flip_list,
- * generates an event if requested at flip time, and frees the nv_drm_flip.
+ * This handler dequeues the first nv_drm_flip from the crtc's flip_list. It
+ * either holds the flip until the scanout that shows it is seen, or sends
+ * its event (and those deferred onto it) and frees the nv_drm_flip.
  */
-static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc)
+static void __nv_drm_handle_flip_event(struct nv_drm_crtc *nv_crtc, bool timeout)
 {
     struct drm_device *dev = nv_crtc->base.dev;
-    struct nv_drm_device *nv_dev = to_nv_device(dev);
-    struct nv_drm_flip *nv_flip;
+    struct nv_drm_flip *flip;
+    bool tracked = false;
+    u64 latch = 0, front_serial = 0;
+    u32 layer = 0;
 
     /*
-     * Acquire event_lock before nv_flip object dequeue, otherwise immediate
-     * flip event delivery from nv_drm_atomic_commit() races ahead and
-     * messes up with event delivery order.
+     * Read the latch of the flip this event will dequeue before taking
+     * event_lock, since the read sleeps. The flip is identified by serial
+     * rather than pointer: a timeout drain in nv_drm_atomic_commit() can free
+     * it while the read runs, and a later flip may reuse the allocation.
      */
-    spin_lock(&dev->event_lock);
-    nv_flip = nv_drm_crtc_dequeue_flip(nv_crtc);
-    if (likely(nv_flip != NULL)) {
-        struct nv_drm_flip *nv_deferred_flip, *nv_next_deferred_flip;
+    if (!timeout && nv_drm_vblank_module_param) {
+        const struct nv_drm_flip *front;
 
-        if (nv_flip->event != NULL) {
-            nv_drm_crtc_send_vblank_event(&nv_crtc->base, nv_flip->event);
-            if (nv_drm_vblank_module_param) {
-                drm_crtc_vblank_put(&nv_crtc->base);
-            }
+        spin_lock(&nv_crtc->flip_list_lock);
+        front = list_first_entry_or_null(&nv_crtc->flip_list,
+                                         struct nv_drm_flip, list_entry);
+        if (front != NULL && front->submitted_at && front->pending_events == 1) {
+            layer = front->latch_layer;
+            front_serial = front->serial;
         }
+        spin_unlock(&nv_crtc->flip_list_lock);
+        if (front_serial != 0) {
+            tracked = nv_drm_read_flip_latch(nv_crtc, layer, &latch);
+        }
+    }
+
+    spin_lock(&dev->event_lock);
+    if (front_serial != 0) {
+        const struct nv_drm_flip *front;
+        bool retired;
 
         /*
-         * Process flips that were deferred until processing of this nv_flip
-         * object.
+         * Timeout drains dequeue under event_lock too, so this check and the
+         * dequeue below see the same front. If a drain retired the flip
+         * while the latch was read, this event belonged to it; do not let it
+         * complete a flip submitted after the drain.
          */
-        list_for_each_entry_safe(nv_deferred_flip,
-                                 nv_next_deferred_flip,
-                                 &nv_flip->deferred_flip_list, list_entry) {
+        spin_lock(&nv_crtc->flip_list_lock);
+        front = list_first_entry_or_null(&nv_crtc->flip_list,
+                                         struct nv_drm_flip, list_entry);
+        retired = front == NULL || front->serial != front_serial;
+        spin_unlock(&nv_crtc->flip_list_lock);
+        if (retired) {
+            spin_unlock(&dev->event_lock);
+            return;
+        }
+    }
+    flip = nv_drm_crtc_dequeue_flip(nv_crtc);
+    if (flip != NULL) {
+        const struct nv_drm_scanout_sample *match = NULL;
 
-            if (nv_deferred_flip->event != NULL) {
-                nv_drm_crtc_send_vblank_event(&nv_crtc->base,
-                                              nv_deferred_flip->event);
-                if (nv_drm_vblank_module_param) {
-                    drm_crtc_vblank_put(&nv_crtc->base);
-                }
-            }
-            list_del(&nv_deferred_flip->list_entry);
+        if (front_serial != 0 && flip->serial == front_serial) {
+            nv_drm_set_flip_latch(nv_crtc, flip, layer, tracked, latch);
+        }
+        /*
+         * Events of commits deferred onto this flip stay with it while it is
+         * held and are sent after its own, so they cannot precede it.
+         */
+        if (flip->event != NULL ||
+            (nv_drm_vblank_module_param && nv_drm_has_deferred_flip_event(flip))) {
+            nv_drm_flush_held_flip(nv_crtc);
+        }
+        if (!timeout && nv_drm_should_hold_flip(nv_crtc, flip, &match)) {
+            /*
+             * Bound the hold so a flip whose latch or sample is never seen
+             * still completes with the latest vblank: by a frame at 20 Hz,
+             * below the minimum refresh of the VRR ranges in use, and on
+             * fixed refresh by at least two frames, since a flip that just
+             * misses a latch is shown a frame later.
+             */
+            const unsigned long delay =
+                max_t(unsigned long, msecs_to_jiffies(50),
+                      usecs_to_jiffies(div_u64(4 * (u64)flip->half_frame_ns,
+                                               NSEC_PER_USEC)));
 
-            nv_drm_free(nv_deferred_flip);
+            nv_crtc->held_flip = flip;
+            nv_crtc->held_vblank_deadline = jiffies + delay;
+            WRITE_ONCE(nv_crtc->held_generation, nv_crtc->held_generation + 1);
+            WRITE_ONCE(nv_crtc->held_latch_layer, flip->latch_layer);
+            smp_wmb();
+            WRITE_ONCE(nv_crtc->held_awaits_latch,
+                       !flip->latch_untracked && flip->latch_gpu_time == 0);
+            cancel_delayed_work(&nv_crtc->flip_vblank_timeout);
+            /*
+             * See nv_drm_flip_vblank_timeout() for the early re-polls. They
+             * are only needed under VRR (half_frame_ns is 0 there): on fixed
+             * refresh the next first-active sample polls the latch anyway.
+             */
+            nv_crtc->held_polls = flip->half_frame_ns == 0 ? NV_DRM_LATCH_POLLS : 0;
+            schedule_delayed_work(&nv_crtc->flip_vblank_timeout,
+                                  READ_ONCE(nv_crtc->held_awaits_latch) &&
+                                      nv_crtc->held_polls != 0 ? 0 : delay);
+        } else {
+            nv_drm_send_completed_flip(nv_crtc, flip, match);
         }
     }
     spin_unlock(&dev->event_lock);
+    wake_up_all(&to_nv_device(dev)->flip_event_wq);
+}
 
-    wake_up_all(&nv_dev->flip_event_wq);
+/* Callers hold event_lock. */
+static void nv_drm_reset_scanout_history(struct nv_drm_crtc *nv_crtc)
+{
+    memset(nv_crtc->scanout, 0, sizeof(nv_crtc->scanout));
+    nv_crtc->next_scanout = 0;
+}
 
-    nv_drm_free(nv_flip);
+/*
+ * Callers hold event_lock. A new mode, VRR state or CRTC enable gets another
+ * chance to hold; a vblank off/on cycle does not, so an idle CRTC that had
+ * holds turned off does not pay for them again on every wakeup.
+ */
+static void nv_drm_reset_late_holds(struct nv_drm_crtc *nv_crtc)
+{
+    nv_crtc->late_holds = 0;
+    nv_crtc->holds_disabled = false;
+}
+
+/* Callers hold event_lock. */
+static u64 nv_drm_newest_scanout_gpu_time(const struct nv_drm_crtc *nv_crtc)
+{
+    u64 newest = 0;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(nv_crtc->scanout); i++) {
+        newest = max(newest, nv_crtc->scanout[i].gpu_time);
+    }
+    return newest;
+}
+
+/*
+ * Callers hold event_lock. Whether a recorded first-active sample older than
+ * @before already followed @flip's latch, after submit: its event is then
+ * going out at least one sample late, whether or not that sample can be
+ * proven to be the one that showed the flip.
+ */
+static bool nv_drm_flip_shown_earlier(const struct nv_drm_crtc *nv_crtc,
+                                      const struct nv_drm_flip *flip, u64 before)
+{
+    unsigned int i;
+
+    if (flip->latch_gpu_time == 0) {
+        return false;
+    }
+    for (i = 0; i < ARRAY_SIZE(nv_crtc->scanout); i++) {
+        const struct nv_drm_scanout_sample *s = &nv_crtc->scanout[i];
+
+        if (s->gpu_time >= flip->latch_gpu_time && s->gpu_time < before &&
+            s->time >= flip->submitted_at) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Callers hold event_lock; record how a hold ended. A late hold delayed the
+ * next window commit by at least a frame. If every hold is late (latches
+ * become visible later than this driver assumes), every flip would be paced
+ * by the hold, so stop holding on this CRTC until nv_drm_reset_late_holds().
+ */
+static void nv_drm_note_hold_end(struct nv_drm_crtc *nv_crtc, bool late)
+{
+    if (!late) {
+        nv_crtc->late_holds = 0;
+        return;
+    }
+    if (++nv_crtc->late_holds >= NV_DRM_LATE_HOLDS_TO_DISABLE &&
+        !nv_crtc->holds_disabled) {
+        nv_crtc->holds_disabled = true;
+        NV_DRM_DEV_LOG_WARN(to_nv_device(nv_crtc->base.dev),
+                            "Head %u: %u flips in a row completed late; no longer holding flips until the next modeset or VRR toggle",
+                            nv_crtc->head, nv_crtc->late_holds);
+    }
+}
+
+void nv_drm_complete_held_flip(struct nv_drm_crtc *nv_crtc)
+{
+    struct drm_device *dev = nv_crtc->base.dev;
+
+    spin_lock(&dev->event_lock);
+    nv_drm_flush_held_flip(nv_crtc);
+    nv_drm_reset_scanout_history(nv_crtc);
+    spin_unlock(&dev->event_lock);
+}
+
+void nv_drm_record_scanout(struct nv_drm_crtc *nv_crtc, u64 gpu_time,
+                           ktime_t time, u32 raster_count)
+{
+    struct drm_crtc *crtc = &nv_crtc->base;
+    struct drm_device *dev = crtc->dev;
+    struct nv_drm_scanout_sample sample = {
+        .gpu_time = gpu_time,
+        .raster_count = raster_count,
+    };
+    struct nv_drm_flip *flip;
+    const struct nv_drm_scanout_sample *match = NULL;
+    bool wait = false, polled = false, tracked = false;
+    u64 latch = 0;
+    u32 layer = 0, generation = 0;
+
+    /* A latch before this first active line is visible by now. */
+    if (READ_ONCE(nv_crtc->held_awaits_latch)) {
+        smp_rmb();
+        generation = READ_ONCE(nv_crtc->held_generation);
+        layer = READ_ONCE(nv_crtc->held_latch_layer);
+        tracked = nv_drm_read_flip_latch(nv_crtc, layer, &latch);
+        polled = true;
+    }
+
+    spin_lock(&dev->event_lock);
+    sample.seq = drm_crtc_vblank_count_and_time(crtc, &sample.time);
+    if (sample.time != time || nv_crtc->flip_vblank_stopped) {
+        goto out;
+    }
+
+    nv_crtc->scanout[nv_crtc->next_scanout] = sample;
+    nv_crtc->next_scanout = (nv_crtc->next_scanout + 1) % ARRAY_SIZE(nv_crtc->scanout);
+    flip = nv_crtc->held_flip;
+    if (!flip) {
+        goto out;
+    }
+
+    if (polled && generation == nv_crtc->held_generation) {
+        nv_drm_set_flip_latch(nv_crtc, flip, layer, tracked, latch);
+        WRITE_ONCE(nv_crtc->held_awaits_latch,
+                   !flip->latch_untracked && flip->latch_gpu_time == 0);
+    }
+    if (!flip->latch_untracked && flip->latch_gpu_time == 0) {
+        /* Not latched yet: keep waiting, bounded by flip_vblank_timeout. */
+        goto out;
+    }
+    if (flip->latch_gpu_time != 0) {
+        match = nv_drm_match_latch(nv_crtc, flip, &wait);
+    }
+    if (!wait && (match || (sample.seq != nv_crtc->held_vblank_seq &&
+                            sample.time >= flip->submitted_at))) {
+        /* Late if an earlier sample than this one already followed the latch. */
+        nv_drm_note_hold_end(nv_crtc, nv_drm_flip_shown_earlier(nv_crtc, flip, gpu_time));
+        nv_drm_send_completed_flip(nv_crtc, nv_drm_take_held_flip(nv_crtc), match);
+    }
+out:
+    spin_unlock(&dev->event_lock);
+}
+
+void nv_drm_flip_vblank_timeout(struct work_struct *work)
+{
+    struct nv_drm_crtc *nv_crtc =
+        container_of(to_delayed_work(work), struct nv_drm_crtc, flip_vblank_timeout);
+    struct drm_device *dev = nv_crtc->base.dev;
+    struct nv_drm_flip *flip;
+    bool polled = false, tracked = false, expired;
+    unsigned long now;
+    u64 latch = 0;
+    u32 layer = 0, generation = 0;
+
+    /*
+     * A hold that started without a visible latch queues this at once and it
+     * re-reads the latch up to NV_DRM_LATCH_POLLS times, sleeping between
+     * reads. The notifier can be written just after FLIP_OCCURRED was
+     * handled, when the first-active sample that shows the flip is already
+     * recorded; under one-shot VRR the next sample would then wait for the
+     * next flip, which the hold keeps out.
+     */
+retry:
+    polled = false;
+    if (READ_ONCE(nv_crtc->held_awaits_latch)) {
+        smp_rmb();
+        generation = READ_ONCE(nv_crtc->held_generation);
+        layer = READ_ONCE(nv_crtc->held_latch_layer);
+        tracked = nv_drm_read_flip_latch(nv_crtc, layer, &latch);
+        polled = true;
+    }
+
+    spin_lock(&dev->event_lock);
+    flip = nv_crtc->held_flip;
+    if (flip == NULL) {
+        goto out;
+    }
+    if (polled && generation == nv_crtc->held_generation) {
+        nv_drm_set_flip_latch(nv_crtc, flip, layer, tracked, latch);
+        WRITE_ONCE(nv_crtc->held_awaits_latch,
+                   !flip->latch_untracked && flip->latch_gpu_time == 0);
+    }
+    now = jiffies;
+    expired = time_after_eq(now, nv_crtc->held_vblank_deadline);
+    if (expired && !flip->latch_untracked && flip->latch_gpu_time == 0 &&
+        is_power_of_2(++nv_crtc->latch_timeouts)) {
+        /* Log the 1st, 2nd, 4th, 8th, ... occurrence per CRTC. */
+        NV_DRM_DEV_LOG_INFO(to_nv_device(dev),
+                            "Head %u flip completed by timeout before its latch was seen (%u times)",
+                            nv_crtc->head, nv_crtc->latch_timeouts);
+    }
+    if (flip->latch_gpu_time != 0) {
+        const struct nv_drm_scanout_sample *match;
+        bool wait = false;
+        ktime_t stamp;
+
+        match = nv_drm_match_latch(nv_crtc, flip, &wait);
+        drm_crtc_vblank_count_and_time(&nv_crtc->base, &stamp);
+        if (match || (!wait && stamp >= flip->submitted_at)) {
+            /*
+             * Not late if the newest sample is the first to follow the latch:
+             * that is the case the early re-reads exist for.
+             */
+            nv_drm_note_hold_end(nv_crtc,
+                expired || nv_drm_flip_shown_earlier(
+                               nv_crtc, flip, nv_drm_newest_scanout_gpu_time(nv_crtc)));
+            nv_drm_send_completed_flip(nv_crtc, nv_drm_take_held_flip(nv_crtc),
+                                       match);
+            goto out;
+        }
+    }
+    if (expired) {
+        nv_drm_note_hold_end(nv_crtc, true);
+        nv_drm_flush_held_flip(nv_crtc);
+        goto out;
+    }
+    if (READ_ONCE(nv_crtc->held_awaits_latch) && nv_crtc->held_polls > 0) {
+        nv_crtc->held_polls--;
+        spin_unlock(&dev->event_lock);
+        usleep_range(NV_DRM_LATCH_POLL_MIN_US, NV_DRM_LATCH_POLL_MAX_US);
+        goto retry;
+    }
+    nv_crtc->held_polls = 0;
+    schedule_delayed_work(&nv_crtc->flip_vblank_timeout,
+                          nv_crtc->held_vblank_deadline - now);
+out:
+    spin_unlock(&dev->event_lock);
+}
+
+void nv_drm_set_flip_vblank_stopped(struct nv_drm_crtc *nv_crtc, bool stopped)
+{
+    struct drm_device *dev = nv_crtc->base.dev;
+
+    spin_lock(&dev->event_lock);
+    nv_crtc->flip_vblank_stopped = stopped;
+    if (stopped) {
+        nv_drm_flush_held_flip(nv_crtc);
+        nv_drm_reset_scanout_history(nv_crtc);
+        nv_drm_reset_late_holds(nv_crtc);
+    }
+    spin_unlock(&dev->event_lock);
+}
+
+static void nv_drm_drain_flip_vblank(struct nv_drm_crtc *nv_crtc)
+{
+    struct drm_device *dev = nv_crtc->base.dev;
+    struct nv_drm_flip *flip;
+
+    spin_lock(&dev->event_lock);
+    /* Include this commit's flip. The CRTC lock excludes new submissions. */
+    spin_lock(&nv_crtc->flip_list_lock);
+    list_for_each_entry(flip, &nv_crtc->flip_list, list_entry) {
+        flip->submitted_at = 0;
+        flip->latch_gpu_time = 0;
+    }
+    spin_unlock(&nv_crtc->flip_list_lock);
+    nv_drm_flush_held_flip(nv_crtc);
+    nv_drm_reset_scanout_history(nv_crtc);
+    nv_drm_reset_late_holds(nv_crtc);
+    spin_unlock(&dev->event_lock);
 }
 
 int nv_drm_atomic_commit(struct drm_device *dev,
@@ -768,6 +1547,27 @@ int nv_drm_atomic_commit(struct drm_device *dev,
     struct drm_crtc *crtc = NULL;
     struct drm_crtc_state *crtc_state = NULL;
     struct nv_drm_device *nv_dev = to_nv_device(dev);
+    u32 cursor_only_crtcs = 0;
+
+    if (nv_drm_vblank_module_param) {
+        bool may_modeset = false;
+
+        for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+            may_modeset |=
+                nv_drm_head_may_modeset(nv_dev,
+                                        &to_nv_crtc_state(crtc_state)->req_config);
+            if (nv_drm_commit_is_cursor_only(crtc, crtc_state, state)) {
+                cursor_only_crtcs |= BIT(drm_crtc_index(crtc));
+            }
+        }
+        /*
+         * The modeset route reprograms the windows of every head in the
+         * request, so no CRTC in it is cursor-only.
+         */
+        if (may_modeset) {
+            cursor_only_crtcs = 0;
+        }
+    }
 
     /*
      * XXX: drm_mode_config_funcs::atomic_commit() mandates to return -EBUSY
@@ -785,31 +1585,61 @@ int nv_drm_atomic_commit(struct drm_device *dev,
             struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 
             /*
-             * Here you aren't required to hold nv_drm_crtc::flip_list_lock
-             * because:
-             *
-             * The core DRM driver acquires lock for all affected crtcs before
-             * calling into ->commit() hook, therefore it is not possible for
-             * other threads to call into ->commit() hook affecting same crtcs
-             * and enqueue flip objects into flip_list -
+             * The core DRM driver acquires the locks of all affected crtcs
+             * before calling into ->commit(), so no other thread can enqueue
+             * flip objects for them:
              *
              *   nv_drm_atomic_commit_internal()
              *     |-> nv_drm_atomic_apply_modeset_config(commit=true)
              *           |-> nv_drm_crtc_enqueue_flip()
              *
-             * Only possibility is list_empty check races with code path
-             * dequeuing flip object -
-             *
-             *   __nv_drm_handle_flip_event()
-             *     |-> nv_drm_crtc_dequeue_flip()
-             *
-             * But this race condition can't lead list_empty() to return
-             * incorrect result. nv_drm_crtc_dequeue_flip() in the middle of
-             * updating the list could not trick us into thinking the list is
-             * empty when it isn't.
+             * nv_drm_crtc_flip_blocks() reads flip_list and held_flip under
+             * event_lock, which orders it against the dequeue-and-hold in
+             * __nv_drm_handle_flip_event().
              */
-            if (!list_empty(&nv_crtc->flip_list)) {
+            if (nv_drm_crtc_flip_blocks(nv_crtc,
+                    cursor_only_crtcs & BIT(drm_crtc_index(crtc)))) {
                 return -EBUSY;
+            }
+        }
+    } else if (nv_drm_vblank_module_param) {
+        for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+            struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+            /*
+             * A window update programmed now could replace a held flip before
+             * it is shown. Only flips from earlier nonblocking commits can be
+             * outstanding here; a blocking commit waits for its own below.
+             * Where no flip can be held (no RG callback was ever registered:
+             * unsupported display HAL or kernel), keep the old behaviour.
+             */
+            if ((cursor_only_crtcs & BIT(drm_crtc_index(crtc))) ||
+                !READ_ONCE(nv_crtc->hold_capable)) {
+                continue;
+            }
+            if (wait_event_timeout(nv_dev->flip_event_wq,
+                                   !nv_drm_crtc_flip_blocks(nv_crtc, false),
+                                   3 * HZ) == 0) {
+                struct nv_drm_flip *queued;
+
+                /*
+                 * Release the held flip, which has completed in hardware.
+                 * Flips still in hardware stay queued for their own
+                 * FLIP_OCCURRED, but are no longer tracked, so they complete
+                 * then as they did before holds existed and this commit
+                 * proceeds as it did then; nothing completes on their behalf.
+                 */
+                NV_DRM_DEV_LOG_ERR(nv_dev, "Pending flip timeout on head %u",
+                                   nv_crtc->head);
+                spin_lock(&dev->event_lock);
+                nv_drm_flush_held_flip(nv_crtc);
+                spin_lock(&nv_crtc->flip_list_lock);
+                list_for_each_entry(queued, &nv_crtc->flip_list, list_entry) {
+                    queued->submitted_at = 0;
+                    queued->latch_gpu_time = 0;
+                }
+                spin_unlock(&nv_crtc->flip_list_lock);
+                spin_unlock(&dev->event_lock);
             }
         }
     }
@@ -877,7 +1707,8 @@ int nv_drm_atomic_commit(struct drm_device *dev,
                                     struct nv_drm_flip, list_entry);
 
                 if (nv_drm_vblank_module_param && nv_new_crtc_state->nv_flip->event != NULL) {
-                    drm_crtc_vblank_get(crtc);
+                    nv_new_crtc_state->nv_flip->vblank_ref =
+                        drm_crtc_vblank_get(crtc) == 0;
                 }
 
                 list_add(&nv_new_crtc_state->nv_flip->list_entry,
@@ -886,6 +1717,22 @@ int nv_drm_atomic_commit(struct drm_device *dev,
                 nv_new_crtc_state->nv_flip = NULL;
             }
             spin_unlock(&nv_crtc->flip_list_lock);
+        }
+
+        if (nv_new_crtc_state->nv_flip != NULL) {
+            /* A held flip is still waiting for its scanout; signal after it. */
+            spin_lock(&dev->event_lock);
+            if (nv_crtc->held_flip != NULL) {
+                if (nv_drm_vblank_module_param && nv_new_crtc_state->nv_flip->event != NULL) {
+                    nv_new_crtc_state->nv_flip->vblank_ref =
+                        drm_crtc_vblank_get(crtc) == 0;
+                }
+                /* Several commits can queue here; keep their events in order. */
+                list_add_tail(&nv_new_crtc_state->nv_flip->list_entry,
+                              &nv_crtc->held_flip->deferred_flip_list);
+                nv_new_crtc_state->nv_flip = NULL;
+            }
+            spin_unlock(&dev->event_lock);
         }
 
         if (nv_new_crtc_state->nv_flip != NULL) {
@@ -906,39 +1753,32 @@ int nv_drm_atomic_commit(struct drm_device *dev,
 
         if (!nonblock) {
             /*
-             * Here you aren't required to hold nv_drm_crtc::flip_list_lock
-             * because:
-             *
-             * The core DRM driver acquires lock for all affected crtcs before
-             * calling into ->commit() hook, therefore it is not possible for
-             * other threads to call into ->commit() hook affecting same crtcs
-             * and enqueue flip objects into flip_list -
+             * The core DRM driver acquires the locks of all affected crtcs
+             * before calling into ->commit(), so no other thread can enqueue
+             * flip objects for them:
              *
              *   nv_drm_atomic_commit_internal()
              *     |-> nv_drm_atomic_apply_modeset_config(commit=true)
              *           |-> nv_drm_crtc_enqueue_flip()
              *
-             * Only possibility is list_empty check races with code path
-             * dequeuing flip object -
-             *
-             *   __nv_drm_handle_flip_event()
-             *     |-> nv_drm_crtc_dequeue_flip()
-             *
-             * But this race condition can't lead list_empty() to return
-             * incorrect result. nv_drm_crtc_dequeue_flip() in the middle of
-             * updating the list could not trick us into thinking the list is
-             * empty when it isn't.
+             * nv_drm_crtc_flip_blocks() reads flip_list and held_flip under
+             * event_lock, which orders it against the dequeue-and-hold in
+             * __nv_drm_handle_flip_event().
              */
             if (wait_event_timeout(
                     nv_dev->flip_event_wq,
-                    list_empty(&nv_crtc->flip_list),
+                    !nv_drm_crtc_flip_blocks(nv_crtc,
+                        cursor_only_crtcs & BIT(drm_crtc_index(crtc))),
                     3 * HZ /* 3 second */) == 0) {
                 NV_DRM_DEV_LOG_ERR(
                     nv_dev,
                     "Flip event timeout on head %u", nv_crtc->head);
                 while (!list_empty(&nv_crtc->flip_list)) {
-                    __nv_drm_handle_flip_event(nv_crtc);
+                    __nv_drm_handle_flip_event(nv_crtc, true);
                 }
+                spin_lock(&dev->event_lock);
+                nv_drm_flush_held_flip(nv_crtc);
+                spin_unlock(&dev->event_lock);
             }
         }
     }
@@ -961,7 +1801,7 @@ void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
         return;
     }
 
-    __nv_drm_handle_flip_event(nv_crtc);
+    __nv_drm_handle_flip_event(nv_crtc, false);
 }
 
 #endif

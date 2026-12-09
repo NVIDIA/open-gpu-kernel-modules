@@ -4470,12 +4470,20 @@ struct NvKmsFramebufferConsoleDisabledParams {
  * Register a callback to be invoked on every vblank interrupt for the
  * specified head.
  *
- * The callback receives two parameters:
+ * The callback receives:
  * - clientData: The 'param' value provided during registration
- * - timestamp: Hardware timestamp in CPU time domain (nanoseconds), adjusted
- *              to point to the first active/visible scan line
+ * - timestamp: CPU RAW time in nanoseconds for the first active scan line;
+ *   0 if the sample is stale or was overwritten, or if NVKMS has no GPU/CPU
+ *   time correlation
+ * - gpuTimeNs: The same sample in GPU clock nanoseconds; 0 only if the sample
+ *   is stale or was overwritten, so it can be nonzero while timestamp is 0
+ * - rasterCount: the 16-bit RG frame counter plus one; 0 whenever gpuTimeNs
+ *   is 0, the counters could not be read, they were read outside the active
+ *   region, or their read time does not place them in the active region that
+ *   follows this sample
  *
- * If the timestamp cannot be determined, a value of 0 is passed to the callback.
+ * Every RG vblank interrupt is reported, including those without a usable
+ * timestamp.
  *
  * This IOCTL can only be used by kernel-mode clients.
  */
