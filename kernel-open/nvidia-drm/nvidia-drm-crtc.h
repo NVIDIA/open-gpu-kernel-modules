@@ -38,10 +38,18 @@
 #endif
 
 #include <drm/drm_crtc.h>
+#include <linux/workqueue.h>
 
 #include "nvtypes.h"
 #include "nvkms-kapi.h"
 #include "nv_drm_common_ioctl.h"
+
+struct nv_drm_scanout_sample {
+    u64 gpu_time;
+    u64 seq;
+    ktime_t time;
+    u32 raster_count;
+};
 
 struct nv_drm_crtc {
     NvU32 head;
@@ -50,6 +58,11 @@ struct nv_drm_crtc {
     /* Last vblank timestamp stored when callback occurs (nanoseconds) */
     NvU64 last_vblank_time;
 #endif
+    /*
+     * Consecutive RG notifications whose time DRM did not account; 2 from
+     * vblank enable until the first accounted one. vblank_time_lock.
+     */
+    u32 unmeasured_vblanks;
 
     /* True if a real vblank interrupt has fired since vblank was enabled.
      *
@@ -60,6 +73,46 @@ struct nv_drm_crtc {
      * timestamp is stale.
      */
     bool vblank_intr_fired;
+
+    /* Hardware-complete flip waiting for scanout feedback; event_lock. */
+    struct nv_drm_flip *held_flip;
+    struct delayed_work flip_vblank_timeout;
+    u64 held_vblank_seq;
+    unsigned long held_vblank_deadline;
+    /*
+     * Written under event_lock, read without it by the vblank callback, which
+     * polls the held flip's latch before taking event_lock (the read sleeps).
+     */
+    bool held_awaits_latch;
+    u32 held_latch_layer;
+    /* Bumped for each held flip, so a read for an earlier one is discarded. */
+    u32 held_generation;
+    /* Early latch re-reads left for the held flip; event_lock. */
+    u32 held_polls;
+    bool flip_vblank_stopped;
+    /*
+     * Recent first-active samples. A held flip is matched against the
+     * samples around its latch, which arrive within two frames of the hold;
+     * four leaves room for one late or duplicate sample.
+     */
+    struct nv_drm_scanout_sample scanout[4];
+    unsigned int next_scanout;
+    /* Identifies flips across lock drops; flip_list_lock. */
+    u64 next_flip_serial;
+    /* Held flips released by timeout without a latch; event_lock. */
+    u32 latch_timeouts;
+    /*
+     * Consecutive holds whose event went out late (at the timeout, or at a
+     * sample after the one that showed the flip), and whether holds are off
+     * on this CRTC because of them; event_lock.
+     */
+    u32 late_holds;
+    bool holds_disabled;
+    /*
+     * Set once an RG callback was registered on a kernel that can hold
+     * flips, and never cleared: a flip can only be held after that.
+     */
+    bool hold_capable;
 
     /**
      * @flip_list:
@@ -121,6 +174,15 @@ struct nv_drm_flip {
      * update.
      */
     uint32_t pending_events;
+    u64 serial;
+    ktime_t submitted_at;
+    s64 half_frame_ns;
+    u64 latch_gpu_time;
+    /* NVKMS layer whose completion notifier times this flip. */
+    u32 latch_layer;
+    /* The layer's notifier cannot report this flip's latch. */
+    bool latch_untracked;
+    bool vblank_ref;
 
     /**
      * @list_entry:
@@ -171,6 +233,8 @@ struct nv_drm_crtc_state {
      * nv_drm_atomic_crtc_destroy_state().
      */
     struct nv_drm_flip *nv_flip;
+    bool requested_planes_checked;
+    u32 requested_planes;
 
     enum nv_drm_transfer_function regamma_tf;
     struct drm_property_blob *regamma_lut;
@@ -337,9 +401,21 @@ struct nv_drm_crtc *nv_drm_crtc_lookup(struct nv_drm_device *nv_dev, NvU32 head)
  * nv_drm_crtc_enqueue_flip - Enqueue nv_drm_flip object to flip_list of crtc.
  */
 static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
-                                            struct nv_drm_flip *nv_flip)
+                                            struct nv_drm_flip *nv_flip,
+                                            bool track_timing)
 {
     spin_lock(&nv_crtc->flip_list_lock);
+    nv_flip->serial = ++nv_crtc->next_flip_serial;
+    if (track_timing && !list_empty(&nv_crtc->flip_list)) {
+        struct nv_drm_flip *pending;
+
+        /* A later programming operation can replace the layer's notifier slot. */
+        list_for_each_entry(pending, &nv_crtc->flip_list, list_entry) {
+            pending->submitted_at = 0;
+            pending->latch_gpu_time = 0;
+        }
+        nv_flip->submitted_at = 0;
+    }
     list_add(&nv_flip->list_entry, &nv_crtc->flip_list);
     spin_unlock(&nv_crtc->flip_list_lock);
 }

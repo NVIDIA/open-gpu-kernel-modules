@@ -173,6 +173,7 @@ struct nv_drm_device {
 
     NvBool supportsSyncpts;
     NvBool supportsColorPassthrough;
+    NvBool supportsFlipSynchronizedInfoframes;
     NvBool isSocDgpuDisplayNeedingWar;
     NvBool subOwnershipGranted;
     NvBool hasFramebufferConsole;
