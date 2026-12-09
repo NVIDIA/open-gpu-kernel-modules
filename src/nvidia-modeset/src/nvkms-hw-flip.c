@@ -384,6 +384,22 @@ static NvBool ValidateScalingUsageBounds(
 /*!
  * Validate the requested usage bounds against the specified maximums.
  */
+static NvBool ValidateLayerUsageBounds(
+    const struct NvKmsUsageBounds *pUsage,
+    const struct NvKmsUsageBounds *pGuaranteedUsage,
+    const NvU32 layer)
+{
+    const NvU64 supportedSurfaceFormatsUnion =
+        pUsage->layer[layer].supportedSurfaceMemoryFormats |
+        pGuaranteedUsage->layer[layer].supportedSurfaceMemoryFormats;
+
+    return (!pUsage->layer[layer].usable || pGuaranteedUsage->layer[layer].usable) &&
+           (supportedSurfaceFormatsUnion ==
+            pGuaranteedUsage->layer[layer].supportedSurfaceMemoryFormats) &&
+           ValidateScalingUsageBounds(&pUsage->layer[layer].scaling,
+                                       &pGuaranteedUsage->layer[layer].scaling);
+}
+
 static NvBool ValidateUsageBounds(
     const NVDevEvoRec *pDevEvo,
     const NvU32 head,
@@ -393,15 +409,7 @@ static NvBool ValidateUsageBounds(
     NvU32 i;
 
     for (i = 0; i < pDevEvo->head[head].numLayers; i++) {
-        const NvU64 supportedSurfaceFormatsUnion =
-            pUsage->layer[i].supportedSurfaceMemoryFormats |
-            pGuaranteedUsage->layer[i].supportedSurfaceMemoryFormats;
-
-        if ((pUsage->layer[i].usable && !pGuaranteedUsage->layer[i].usable) ||
-            (supportedSurfaceFormatsUnion !=
-             pGuaranteedUsage->layer[i].supportedSurfaceMemoryFormats) ||
-            !ValidateScalingUsageBounds(&pUsage->layer[i].scaling,
-                                        &pGuaranteedUsage->layer[i].scaling)) {
+        if (!ValidateLayerUsageBounds(pUsage, pGuaranteedUsage, i)) {
             return FALSE;
         }
     }
@@ -2964,10 +2972,46 @@ void nvScheduleLowerDispBandwidthTimer(NVDevEvoPtr pDevEvo)
                           30000000 /* 30 seconds */);
 }
 
+static NvBool ShouldLowerLayerUsageBounds(const NVDevEvoRec *pDevEvo,
+                                          NvU32 sd, NvU32 head, NvU32 layer)
+{
+    const NVEvoSubDevHeadStateRec *pHeadState =
+        &pDevEvo->gpus[sd].headState[head];
+    const NVDispEvoRec *pDispEvo = pDevEvo->gpus[sd].pDispEvo;
+    const struct NvKmsUsageBounds *pCurrent = &pHeadState->usage;
+    NvU32 apiHead;
+
+    if (!pCurrent->layer[layer].usable ||
+        nvEvoLayerUsageBoundsEqual(pCurrent, &pHeadState->targetUsage, layer)) {
+        return FALSE;
+    }
+
+    if (pDevEvo->isSOCDisplay || layer == NVKMS_MAIN_LAYER ||
+        !nvHeadIsActive(pDispEvo, head)) {
+        return TRUE;
+    }
+
+    /*
+     * Keep an already programmed overlay bound if it fits within the
+     * envelope checked by IMP for the whole display at modeset. This lets a
+     * compatible re-enable skip a synchronous Core update.
+     */
+    WITH_APIHEAD_FOR_HEAD(pDevEvo, sd, head, apiHead) {
+        if (!(pDispEvo->apiHeadState[apiHead].modeValidationParams.overrides &
+              NVKMS_MODE_VALIDATION_NO_EXTENDED_GPU_CAPABILITIES_CHECK)) {
+            return !ValidateLayerUsageBounds(
+                pCurrent,
+                &pDispEvo->headState[head].timings.viewPort.guaranteedUsage,
+                layer);
+        }
+    } WITH_APIHEAD_FOR_HEAD_DONE;
+
+    return TRUE;
+}
+
 /*!
- * Check whether the core, base, and overlay channels are idle (i.e. no methods
- * pending in the corresponding pushbuffer) and lower the usage bounds if
- * possible.
+ * Lower eligible usage bounds once the corresponding channels have no
+ * methods pending.
  */
 static NvBool TryLoweringUsageBoundsOneHead(NVDevEvoPtr pDevEvo, NvU32 sd,
                                             NvU32 head,
@@ -2983,36 +3027,21 @@ static NvBool TryLoweringUsageBoundsOneHead(NVDevEvoPtr pDevEvo, NvU32 sd,
     int i;
 
     for (i = 0; i < pDevEvo->head[head].numLayers; i++) {
-        if (pCurrent->layer[i].usable && !pTarget->layer[i].usable) {
-            NvBool isMethodPending;
+        NvBool isMethodPending;
 
-            if (pDevEvo->hal->IsChannelMethodPending(
-                                        pDevEvo,
-                                        pDevEvo->head[head].layer[i],
-                                        sd,
-                                        &isMethodPending) && !isMethodPending) {
-                newUsage.layer[i] = pTarget->layer[i];
-                changed = TRUE;
-            } else {
-                scheduleLater = TRUE;
-            }
-        } else if ((pCurrent->layer[i].usable && pTarget->layer[i].usable) &&
-                   ((pCurrent->layer[i].supportedSurfaceMemoryFormats !=
-                     pTarget->layer[i].supportedSurfaceMemoryFormats) ||
-                    (!nvEvoScalingUsageBoundsEqual(&pCurrent->layer[i].scaling,
-                                                   &pTarget->layer[i].scaling)))) {
-            NvBool isMethodPending;
+        if (!ShouldLowerLayerUsageBounds(pDevEvo, sd, head, i)) {
+            continue;
+        }
 
-            if (pDevEvo->hal->IsChannelMethodPending(
-                                        pDevEvo,
-                                        pDevEvo->head[head].layer[i],
-                                        sd,
-                                        &isMethodPending) && !isMethodPending) {
-                newUsage.layer[i] = pTarget->layer[i];
-                changed = TRUE;
-            } else {
-                scheduleLater = TRUE;
-            }
+        if (pDevEvo->hal->IsChannelMethodPending(
+                                    pDevEvo,
+                                    pDevEvo->head[head].layer[i],
+                                    sd,
+                                    &isMethodPending) && !isMethodPending) {
+            newUsage.layer[i] = pTarget->layer[i];
+            changed = TRUE;
+        } else {
+            scheduleLater = TRUE;
         }
     }
 
@@ -3130,14 +3159,19 @@ static void SchedulePostFlipIMP(NVDevEvoPtr pDevEvo)
         for (head = 0; head < pDispEvo->pDevEvo->numHeads; head++) {
             const NVEvoSubDevHeadStateRec *pHeadState =
                 &pDevEvo->gpus[sd].headState[head];
+            NvU32 layer;
 
-            if (!UsageBoundsEqual(&pHeadState->usage,
-                                  &pHeadState->targetUsage) ||
-                (pHeadState->disableMidFrameAndDWCFWatermark !=
-                 pHeadState->targetDisableMidFrameAndDWCFWatermark)) {
-
+            if (pHeadState->disableMidFrameAndDWCFWatermark !=
+                pHeadState->targetDisableMidFrameAndDWCFWatermark) {
                 SchedulePostFlipIMPTimer(pDevEvo);
                 return;
+            }
+
+            for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+                if (ShouldLowerLayerUsageBounds(pDevEvo, sd, head, layer)) {
+                    SchedulePostFlipIMPTimer(pDevEvo);
+                    return;
+                }
             }
         }
     }
