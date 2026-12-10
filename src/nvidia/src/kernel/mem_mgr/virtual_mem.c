@@ -1587,6 +1587,48 @@ virtmemUnmapFrom_IMPL
     NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || pParams->size != pDmaMappingInfo->pMemDesc->Size;
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
 
+    if (bPartialUnmap)
+    {
+        NvU64 mappingEnd;
+        NvU64 unmapEnd;
+        NvU64 mapAlign = pDmaMappingInfo->mapPageSize;
+        NvU64 descPageSize = memdescGetPageSize(pDmaMappingInfo->pMemDesc,
+                                                pDmaMappingInfo->addressTranslation);
+
+        NV_CHECK_OR_RETURN(LEVEL_ERROR,
+                           portSafeAddU64(pDmaMappingInfo->DmaOffset, pDmaMappingInfo->pMemDesc->Size, &mappingEnd) &&
+                               portSafeAddU64(dmaOffset, pParams->size, &unmapEnd) &&
+                               (pParams->size > 0) &&
+                               (dmaOffset >= pDmaMappingInfo->DmaOffset) &&
+                               (unmapEnd <= mappingEnd),
+                           NV_ERR_INVALID_ARGUMENT);
+
+        if (!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
+        {
+            NV_CHECK_OR_RETURN(LEVEL_ERROR, pVirtualMemory->bReserveVaOnAlloc, NV_ERR_INVALID_ARGUMENT);
+        }
+
+        //
+        // Partial unmap splits pDmaMappingInfo at cut boundaries before
+        // dmaFreeMapping unmaps pageSize-aligned PTEs and before
+        // intermapRegisterDmaMapping indexes sub-mappings aligned to memdesc
+        // pageSize. Reject cuts bisecting a mapped page before mutating state.
+        //
+        if (descPageSize > mapAlign)
+            mapAlign = descPageSize;
+
+        if (mapAlign > 1)
+        {
+            NV_CHECK_OR_RETURN(LEVEL_ERROR, (0ULL == (mapAlign & (mapAlign - 1ULL))), NV_ERR_INVALID_STATE);
+
+            if (dmaOffset > pDmaMappingInfo->DmaOffset)
+                NV_CHECK_OR_RETURN(LEVEL_ERROR, NV_IS_ALIGNED64(dmaOffset, mapAlign), NV_ERR_INVALID_ARGUMENT);
+
+            if (unmapEnd < mappingEnd)
+                NV_CHECK_OR_RETURN(LEVEL_ERROR, NV_IS_ALIGNED64(unmapEnd, mapAlign), NV_ERR_INVALID_ARGUMENT);
+        }
+    }
+
     if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
     {
         NV_ASSERT_OR_RETURN(!bPartialUnmap, NV_ERR_INVALID_ARGUMENT);
