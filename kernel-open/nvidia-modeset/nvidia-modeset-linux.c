@@ -134,6 +134,21 @@ MODULE_PARM_DESC(frl_train_backoff_ms,
 static unsigned int frl_train_backoff_ms = 0;
 module_param_named(frl_train_backoff_ms, frl_train_backoff_ms, uint, 0444);
 
+MODULE_PARM_DESC(frl_train_timeout_ms,
+                  "For an HDMI FRL sink that has trained successfully before, "
+                  "keep retrying a failed link training every 250 ms until it "
+                  "succeeds or this many milliseconds have passed since "
+                  "training started, instead of a fixed number of attempts "
+                  "(0 = disabled, the default). How long a sink needs after a "
+                  "wake before it can be trained varies from sink to sink and "
+                  "from wake to wake; a generous timeout costs nothing when "
+                  "the sink is ready sooner, because retrying stops at the "
+                  "first success. A sink that has never trained keeps the "
+                  "stock attempts (and frl_train_backoff_ms). The retries are "
+                  "done while the display lock is held.");
+static unsigned int frl_train_timeout_ms = 0;
+module_param_named(frl_train_timeout_ms, frl_train_timeout_ms, uint, 0444);
+
 MODULE_PARM_DESC(frl_caps_retention,
                   "When a fresh HDMI FRL link assessment fails (for example "
                   "during display sleep/wake) and the EDID is unchanged, keep "
@@ -247,6 +262,11 @@ enum NvKmsFrlRateForce nvkms_force_frl_rate(void)
 NvU32 nvkms_frl_train_backoff_ms(void)
 {
     return frl_train_backoff_ms;
+}
+
+NvU32 nvkms_frl_train_timeout_ms(void)
+{
+    return frl_train_timeout_ms;
 }
 
 NvBool nvkms_frl_caps_retention(void)
