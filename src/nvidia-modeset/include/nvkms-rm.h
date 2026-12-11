@@ -79,6 +79,8 @@ NvBool nvRMSyncEvoChannel(
     NVDevEvoPtr pDevEvo,
     NVEvoChannelPtr pChannel,
     NvU32 errorToken);
+NvBool nvRMWaitForBaseChannelIdle(NVDevEvoPtr pDevEvo, NvU32 head,
+                                  NvU64 *pStartTime, NvBool *pTimedOut);
 NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head,
                            NvBool *stoppedBase);
 NvBool nvRmEvoClassListCheck(const NVDevEvoRec *pDevEvo, NvU32 classID);

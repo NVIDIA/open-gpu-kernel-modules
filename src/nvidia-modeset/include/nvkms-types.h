@@ -3215,12 +3215,16 @@ typedef const struct _nv_evo_hal {
     NvBool (*ForceIdleSatelliteChannelIgnoreLock)(NVDevEvoPtr,
                                                   const NVEvoIdleChannelState *idleChannelState);
 
-    void (*AccelerateChannel)(NVDevEvoPtr pDevEvo,
-                              NVEvoChannelPtr pChannel,
-                              const NvU32 sd,
-                              const NvBool trashPendingMethods,
-                              const NvBool unblockMethodsInExecutation,
-                              NvU32 *pOldAccelerators);
+    /*
+     * Returns TRUE iff an accelerator override was applied and
+     * *pOldAccelerators is valid for ResetChannelAccelerators().
+     */
+    NvBool (*AccelerateChannel)(NVDevEvoPtr pDevEvo,
+                                NVEvoChannelPtr pChannel,
+                                const NvU32 sd,
+                                const NvBool trashPendingMethods,
+                                const NvBool unblockMethodsInExecutation,
+                                NvU32 *pOldAccelerators);
 
     void (*ResetChannelAccelerators)(NVDevEvoPtr pDevEvo,
                                      NVEvoChannelPtr pChannel,

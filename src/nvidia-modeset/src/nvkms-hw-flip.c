@@ -3154,6 +3154,7 @@ static void SkipLayerPendingFlips(NVDevEvoRec *pDevEvo,
         struct {
             struct {
                 NvU32 oldAccelMask;
+                NvBool accelerated;
             } head[NVKMS_MAX_HEADS_PER_DISP];
         } sd[NVKMS_MAX_SUBDEVICES];
     } accelState = { };
@@ -3173,13 +3174,14 @@ static void SkipLayerPendingFlips(NVDevEvoRec *pDevEvo,
                 continue;
             }
 
-            pDevEvo->hal->AccelerateChannel(
-                pDevEvo,
-                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER],
-                sd,
-                trashPendingMethods,
-                unblockMethodsInExecutation,
-                &accelState.sd[sd].head[head].oldAccelMask);
+            accelState.sd[sd].head[head].accelerated =
+                pDevEvo->hal->AccelerateChannel(
+                    pDevEvo,
+                    pDevEvo->head[head].layer[NVKMS_MAIN_LAYER],
+                    sd,
+                    trashPendingMethods,
+                    unblockMethodsInExecutation,
+                    &accelState.sd[sd].head[head].oldAccelMask);
         }
     }
 
@@ -3214,13 +3216,15 @@ static void SkipLayerPendingFlips(NVDevEvoRec *pDevEvo,
                 }
             }
 
-            pDevEvo->hal->ResetChannelAccelerators(
-                pDevEvo,
-                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER],
-                sd,
-                trashPendingMethods,
-                unblockMethodsInExecutation,
-                accelState.sd[sd].head[head].oldAccelMask);
+            if (accelState.sd[sd].head[head].accelerated) {
+                pDevEvo->hal->ResetChannelAccelerators(
+                    pDevEvo,
+                    pDevEvo->head[head].layer[NVKMS_MAIN_LAYER],
+                    sd,
+                    trashPendingMethods,
+                    unblockMethodsInExecutation,
+                    accelState.sd[sd].head[head].oldAccelMask);
+            }
         }
     }
 }
@@ -3476,7 +3480,8 @@ void nvIdleMainLayerChannels(
         for (head = 0; head < pDevEvo->numHeads; head++) {
             NVEvoChannelPtr pMainLayerChannel =
                 pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
-            if (idleChannelMask & pMainLayerChannel->channelMask) {
+            if ((pMainLayerChannel != NULL) &&
+                (idleChannelMask & pMainLayerChannel->channelMask)) {
 
                 NvBool isMethodPending = FALSE;
                 if (!pDevEvo->hal->IsChannelMethodPending(

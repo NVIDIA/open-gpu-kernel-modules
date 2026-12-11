@@ -233,12 +233,12 @@ NvBool nvEvoForceIdleSatelliteChannelIgnoreLockC3(
     NVDevEvoPtr pDevEvo,
     const NVEvoIdleChannelState *idleChannelState);
 
-void nvEvoAccelerateChannelC3(NVDevEvoPtr pDevEvo,
-                                   NVEvoChannelPtr pChannel,
-                                   const NvU32 sd,
-                                   const NvBool trashPendingMethods,
-                                   const NvBool unblockMethodsInExecutation,
-                                   NvU32 *pOldAccelerators);
+NvBool nvEvoAccelerateChannelC3(NVDevEvoPtr pDevEvo,
+                                NVEvoChannelPtr pChannel,
+                                const NvU32 sd,
+                                const NvBool trashPendingMethods,
+                                const NvBool unblockMethodsInExecutation,
+                                NvU32 *pOldAccelerators);
 
 void nvEvoResetChannelAcceleratorsC3(NVDevEvoPtr pDevEvo,
                                           NVEvoChannelPtr pChannel,

@@ -4209,16 +4209,36 @@ BeginEndModeset(NVDevEvoPtr pDevEvo,
  */
 static NvBool IdleAllSatelliteChannels(NVDevEvoRec *pDevEvo)
 {
+    NVEvoIdleChannelState idleChannelState = { 0 };
+    NVEvoChannelMask busyChannelMask = 0;
+    NvU64 startTime = 0;
     NvU32 head;
 
+    /*
+     * Share one initial timeout cursor across all heads while waiting for
+     * pending methods to drain. Per-head ForceIdleSatelliteChannel cannot
+     * drain a wedged 2Heads1OR or CORE-interlocked window group one head at
+     * a time without IGNORE_INTERLOCK | IGNORE_FLIPLOCK, so collect every
+     * head still busy after the wait and force-idle them together once.
+     */
     for (head = 0; head < pDevEvo->numHeads; head++) {
-        NvBool unused;
-        if (!nvRMIdleBaseChannel(pDevEvo, head, &unused)) {
+        NvBool timedOut = FALSE;
+        if (!nvRMWaitForBaseChannelIdle(pDevEvo, head, &startTime, &timedOut)) {
             return FALSE;
+        }
+        if (timedOut) {
+            busyChannelMask |=
+                pDevEvo->head[head].layer[NVKMS_MAIN_LAYER]->channelMask;
         }
     }
 
-    return TRUE;
+    if (busyChannelMask == 0) {
+        return TRUE;
+    }
+
+    idleChannelState.channelMask = busyChannelMask;
+    return pDevEvo->hal->ForceIdleSatelliteChannelIgnoreLock(
+        pDevEvo, &idleChannelState);
 }
 
 /*!
