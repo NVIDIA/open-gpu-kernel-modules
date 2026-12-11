@@ -937,6 +937,7 @@ static int nv_drm_dev_load(struct drm_device *dev)
     nv_dev->semsurf_max_submitted_offset =
         resInfo.caps.semsurf.maxSubmittedOffset;
 
+    spin_lock_init(&nv_dev->display_semaphores.lock);
     nv_dev->display_semaphores.count =
         resInfo.caps.numDisplaySemaphores;
     nv_dev->display_semaphores.next_index = 0;

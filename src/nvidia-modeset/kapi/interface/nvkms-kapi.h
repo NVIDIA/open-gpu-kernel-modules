@@ -1632,7 +1632,9 @@ struct NvKmsKapiFunctionsTable {
      * when they have prepared it for use by previously calling
      * \ref tryInitDisplaySemaphore() on it, but are then prevented from
      * submitting the associated hardware operations to consume it due to the
-     * subsequent failure of some software or hardware operation.
+     * subsequent failure of some software or hardware operation. The semaphore
+     * must not have been submitted to hardware, may already have been signaled
+     * via \ref signalDisplaySemaphore(), and this callback must not sleep.
      *
      * \param [in] device         The device which will utilize the semaphore.
      *

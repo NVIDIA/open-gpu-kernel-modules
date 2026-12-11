@@ -34,6 +34,7 @@
 
 #include <drm/drm_device.h>
 #include <drm/drm_gem.h>
+#include <linux/spinlock.h>
 
 #include "nvidia-drm-os-interface.h"
 
@@ -182,6 +183,12 @@ struct nv_drm_device {
     struct drm_property *nv_hdcp_level_property;
 
     struct {
+        /*
+         * Protects next_index, KAPI display-semaphore slot transitions
+         * (tryInit/signal/cancel), and plane-fence callback hand-off.
+         * Fence callback registration and removal run outside this lock.
+         */
+        spinlock_t lock;
         NvU32 count;
         NvU32 next_index;
     } display_semaphores;

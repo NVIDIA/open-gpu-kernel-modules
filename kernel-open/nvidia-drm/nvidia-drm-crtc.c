@@ -2466,6 +2466,15 @@ static inline bool nv_drm_crtc_duplicate_req_head_modeset_config(
     for (i = 0; i < ARRAY_SIZE(old->layerRequestedConfig); i++) {
         new->layerRequestedConfig[i].config =
             old->layerRequestedConfig[i].config;
+        /*
+         * __nv_drm_convert_in_fences() and plane_req_config_update() populate
+         * transient per-commit syncParams (pre-syncpt, post-syncpt, and
+         * display-semaphore index) after state swap. Clear syncParams on
+         * duplicate so KmsSetMode (bFromKmsSetMode) cannot re-arm a consumed
+         * semaphore slot when an active plane is omitted from a later commit.
+         */
+        memset(&new->layerRequestedConfig[i].config.syncParams, 0,
+               sizeof(new->layerRequestedConfig[i].config.syncParams));
     }
 
     return true;
