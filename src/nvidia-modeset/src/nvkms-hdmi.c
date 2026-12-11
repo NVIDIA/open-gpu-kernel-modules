@@ -2344,6 +2344,14 @@ NvBool nvHdmiFrlAssessLink(NVDpyEvoPtr pDpyEvo)
                                          &pDpyEvo->hdmi.sinkCaps);
     if (ret != NVHDMIPKT_SUCCESS) {
         nvAssert(ret == NVHDMIPKT_SUCCESS);
+
+        /*
+         * The assessment just rejected the link (training failure zeroes
+         * linkMaxFRLRate).  If the link trained successfully before and the
+         * EDID is unchanged, restore the last-known-good caps so FRL-capable
+         * modes remain in the connector mode list.
+         */
+        nvDpyFrlRestoreLastGoodCaps(pDpyEvo, "link assessment failed");
         return FALSE;
     }
 
@@ -2953,6 +2961,75 @@ static enum NvKmsFrlRateForce GetForceMaxFrlRateType(
     return NVKMS_FRL_RATE_FORCE_NONE;
 }
 
+/* Delay between attempts in the patient retry path (frl_recovery_timeout_ms). */
+#define NVKMS_FRL_PATIENT_RETRY_USEC  250000
+
+/*
+ * Whether the display on this head's connector has already had FRL caps
+ * successfully assessed (that is, it has trained before; same EDID).  Such a
+ * sink that now fails to train is much more likely to be slow to wake than unable to
+ * train, so it is worth waiting for.  Captured in nvDpyProbeMaxPixelClock().
+ */
+static NvBool HdmiHeadDpyTrainedBefore(NVDispEvoRec *pDispEvo,
+                                       const NVDispHeadStateEvoRec *pHeadState)
+{
+    const NVDpyEvoRec *pDpyEvo;
+
+    if (pHeadState->pConnectorEvo == NULL) {
+        return FALSE;
+    }
+
+    pDpyEvo = nvGetDpyEvoFromDispEvo(pDispEvo,
+                                     pHeadState->pConnectorEvo->displayId);
+
+    if ((pDpyEvo == NULL) || !pDpyEvo->hdmi.lastGoodFrlCaps.valid) {
+        return FALSE;
+    }
+
+    /* Only the same sink counts: a different EDID means a different sink. */
+    return (pDpyEvo->edid.buffer != NULL) &&
+           (pDpyEvo->edid.length == pDpyEvo->hdmi.lastGoodFrlCaps.edidLength) &&
+           (pDpyEvo->edid.length <= NVKMS_EDID_BUFFER_SIZE) &&
+           (nvkms_memcmp(pDpyEvo->edid.buffer,
+                         pDpyEvo->hdmi.lastGoodFrlCaps.edidBuffer,
+                         pDpyEvo->edid.length) == 0);
+}
+
+/*
+ * Keep retrying FRL training, every NVKMS_FRL_PATIENT_RETRY_USEC, until it
+ * succeeds or 'timeoutUsec' have passed since 'startUsec'.  The caller holds
+ * the nvkms lock, like the stock retry loop.  *pAttempts gets the number of
+ * attempts made.
+ */
+static NVHDMIPKT_RESULT HdmiFrlTrainUntilTimeout(NVDispEvoRec *pDispEvo,
+                                                 NvU32 head,
+                                                 NvU64 startUsec,
+                                                 NvU64 timeoutUsec,
+                                                 NvU32 *pAttempts)
+{
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    NVHDMIPKT_RESULT ret;
+
+    *pAttempts = 0;
+
+    for (;;) {
+        ret = NvHdmi_SetFRLConfig(pDevEvo->hdmiLib.handle,
+                                  pDispEvo->displayOwner,
+                                  pHeadState->activeRmId,
+                                  NV_FALSE /* bFakeLt */,
+                                  &pHeadState->hdmiFrlConfig);
+        (*pAttempts)++;
+
+        if ((ret == NVHDMIPKT_SUCCESS) ||
+            ((nvkms_get_usec() - startUsec) >= timeoutUsec)) {
+            return ret;
+        }
+
+        nvkms_usleep(NVKMS_FRL_PATIENT_RETRY_USEC);
+    }
+}
+
 void nvHdmiFrlSetConfig(NVDispEvoRec *pDispEvo, NvU32 head)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
@@ -2969,17 +3046,72 @@ void nvHdmiFrlSetConfig(NVDispEvoRec *pDispEvo, NvU32 head)
 
     nvAssert(pHeadState->activeRmId != 0);
 
-    do {
-        ret = NvHdmi_SetFRLConfig(pDevEvo->hdmiLib.handle,
-                                  pDispEvo->displayOwner,
-                                  pHeadState->activeRmId,
-                                  NV_FALSE /* bFakeLt */,
-                                  pFrlConfig);
-    } while (ret != NVHDMIPKT_SUCCESS && retries++ < MAX_RETRIES);
+    /*
+     * Some sinks (notably high-refresh FRL displays) take a few seconds
+     * after a wake before they can be trained, while the stock loop makes
+     * all its attempts within a few milliseconds, so every attempt fails.
+     *
+     * With frl_recovery_timeout_ms, a sink that has trained successfully
+     * before is retried every NVKMS_FRL_PATIENT_RETRY_USEC until it succeeds
+     * or the timeout, counted from the start of training, passes.  How long
+     * a sink needs varies, but retrying stops at the first success, so a
+     * generous timeout costs nothing when the sink is ready sooner and need
+     * not be tuned to the sink.  Any other sink keeps the stock attempts.
+     */
+    const NvU64 recoveryTimeoutUsec =
+        (NvU64)nvkms_frl_recovery_timeout_ms() * 1000;
+    const NvBool patient = (recoveryTimeoutUsec != 0) &&
+                           HdmiHeadDpyTrainedBefore(pDispEvo, pHeadState);
+    const NvU64 trainStartUsec = nvkms_get_usec();
+
+    if (patient) {
+        NvU32 attempts;
+
+        ret = HdmiFrlTrainUntilTimeout(pDispEvo, head, trainStartUsec,
+                                       recoveryTimeoutUsec, &attempts);
+        retries = attempts - 1;
+
+        if (ret == NVHDMIPKT_SUCCESS && attempts > 1) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "HDMI FRL: link training succeeded on attempt %u, "
+                         "%llu ms after it started.",
+                         attempts,
+                         (unsigned long long)
+                             ((nvkms_get_usec() - trainStartUsec) / 1000));
+        } else if (ret != NVHDMIPKT_SUCCESS) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                         "HDMI FRL: link training still failing after %u "
+                         "attempts over %llu ms.",
+                         attempts,
+                         (unsigned long long)
+                             ((nvkms_get_usec() - trainStartUsec) / 1000));
+        }
+    } else {
+        do {
+            ret = NvHdmi_SetFRLConfig(pDevEvo->hdmiLib.handle,
+                                      pDispEvo->displayOwner,
+                                      pHeadState->activeRmId,
+                                      NV_FALSE /* bFakeLt */,
+                                      pFrlConfig);
+        } while (ret != NVHDMIPKT_SUCCESS && retries++ < MAX_RETRIES);
+    }
 
     if (ret != NVHDMIPKT_SUCCESS) {
         nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
                      "HDMI FRL link training failed.");
+
+        if (recoveryTimeoutUsec != 0 && !patient) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "HDMI FRL: not retrying for frl_recovery_timeout_ms: "
+                         "this sink has not trained successfully before.");
+        }
+
+        if (recoveryTimeoutUsec == 0) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                         "Some sinks need several seconds after a wake before "
+                         "FRL training can succeed; try the "
+                         "frl_recovery_timeout_ms module parameter.");
+        }
 
         /*
          * Link training failed even after retrying.  Since link training
