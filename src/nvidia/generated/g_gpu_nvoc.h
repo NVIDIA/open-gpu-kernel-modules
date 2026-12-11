@@ -3156,6 +3156,16 @@ static inline NvBool gpuIsTdispFeatureEnabled(struct OBJGPU *pGpu) {
 #define gpuIsTdispFeatureEnabled(pGpu) gpuIsTdispFeatureEnabled_IMPL(pGpu)
 #endif // __nvoc_gpu_h_disabled
 
+NvBool gpuIsTdiErrorReceived_IMPL(struct OBJGPU *pGpu);
+#ifdef __nvoc_gpu_h_disabled
+static inline NvBool gpuIsTdiErrorReceived(struct OBJGPU *pGpu) {
+    NV_ASSERT_FAILED_PRECOMP("OBJGPU was disabled!");
+    return NV_FALSE;
+}
+#else // __nvoc_gpu_h_disabled
+#define gpuIsTdiErrorReceived(pGpu) gpuIsTdiErrorReceived_IMPL(pGpu)
+#endif // __nvoc_gpu_h_disabled
+
 NvBool gpuIsCCFeatureEnabled_IMPL(struct OBJGPU *pGpu);
 #ifdef __nvoc_gpu_h_disabled
 static inline NvBool gpuIsCCFeatureEnabled(struct OBJGPU *pGpu) {
@@ -5904,6 +5914,14 @@ static inline NV_STATUS gpuWriteBusConfigReg_395e98(struct OBJGPU *pGpu, NvU32 i
 }
 
 static inline NV_STATUS gpuReadBusConfigReg_395e98(struct OBJGPU *pGpu, NvU32 index, NvU32 *data){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS gpuReadFunctionConfigReg_395e98(struct OBJGPU *pGpu, NvU32 function, NvU32 reg, NvU32 *data){
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+static inline NV_STATUS gpuWriteFunctionConfigReg_395e98(struct OBJGPU *pGpu, NvU32 function, NvU32 reg, NvU32 data){
     return NV_ERR_NOT_SUPPORTED;
 }
 

@@ -296,6 +296,15 @@ static inline NV_STATUS clientAddAccessBackRef(struct RsClient *pClient, struct 
 #define clientAddAccessBackRef(pClient, pResourceRef) clientAddAccessBackRef_IMPL(pClient, pResourceRef)
 #endif // __nvoc_rs_client_h_disabled
 
+void clientRemoveAccessBackRef_IMPL(struct RsClient *pClient, struct RsResourceRef *pResourceRef);
+#ifdef __nvoc_rs_client_h_disabled
+static inline void clientRemoveAccessBackRef(struct RsClient *pClient, struct RsResourceRef *pResourceRef) {
+    NV_ASSERT_FAILED_PRECOMP("RsClient was disabled!");
+}
+#else // __nvoc_rs_client_h_disabled
+#define clientRemoveAccessBackRef(pClient, pResourceRef) clientRemoveAccessBackRef_IMPL(pClient, pResourceRef)
+#endif // __nvoc_rs_client_h_disabled
+
 void clientFreeAccessBackRefs_IMPL(struct RsClient *pClient, RsServer *pServer);
 #ifdef __nvoc_rs_client_h_disabled
 static inline void clientFreeAccessBackRefs(struct RsClient *pClient, RsServer *pServer) {

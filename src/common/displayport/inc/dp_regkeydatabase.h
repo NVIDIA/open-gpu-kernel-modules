@@ -141,6 +141,9 @@
 //
 #define NV_DP_REGKEY_FORCE_NATIVE_DISPLAYID2X_READ         "FORCE_NATIVE_DISPLAYID2X_READ"
 
+// Skip DP link assessment; assume max link config is reachable
+#define NV_DP_REGKEY_SKIP_DP_LINK_ASSESS                      "SKIP_DP_LINK_ASSESS"
+
 // Disable NO_VCPF WAR for DP_MST Tunneling
 #define NV_DP_REGKEY_DISABLE_DP_MST_TUNNELING_NO_VCPF_WAR     "DISABLE_DP_MST_TUNNELING_NO_VCPF_WAR"
 
@@ -169,6 +172,13 @@
 // Disable adopting the DIA aggregated downstream DPCD rev as the policy rev on
 // internal DP tunneling links.
 #define NV_DP_REGKEY_DISABLE_DP_TUN_DIA_DPCD_REV_WAR "DISABLE_DP_TUN_DIA_DPCD_REV_WAR"
+
+//
+// Disable the notifyAttachBegin early exit that fails the modeset up front when
+// the sink behind an internal DP tunnel has stopped answering AUX.
+// The early exit is enabled by default.
+//
+#define NV_DP_REGKEY_DISABLE_DP_TUN_NAB_EARLY_EXIT "DISABLE_DP_TUN_NAB_EARLY_EXIT"
 
 //
 // Data Base used to store all the regkey values.
@@ -232,6 +242,8 @@ struct DP_REGKEY_DATABASE
     bool  bDisableDpMstTunnelingFec;
     bool  bDisableDpTunLttprCapsChunkRead;
     bool  bDisableDpTunDiaDpcdRevWar;
+    bool  bSkipDpLinkAssess;
+    bool  bDisableDpTunNabEarlyExit;
 };
 
 extern struct DP_REGKEY_DATABASE dpRegkeyDatabase;

@@ -525,6 +525,20 @@ dispchnDestruct_IMPL
     LOCK_METER_DATA(FREE_CHANNEL_DISP, pDispChannel->DispClass, 0, 0);
 
     //
+    // Any channel is kernel only channel. dispchnConstruct returns early for it:
+    // no pClientChannelTable entry, no channel mapping and no HW channel were
+    // set up. Mirror that here. In particular, the channel number returned by
+    // kdispGetChannelNum() for ANY (NV_PDISP_CHN_NUM_ANY) is only the ctx dma hash
+    // channel id and is not a valid pClientChannelTable index. Ctx dmas can be
+    // bound to an ANY channel, so those still need to be unbound.
+    //
+    if (pDispChannel->DispClass == dispChnClass_Any)
+    {
+        dispchnUnbindAllCtx(pGpu, pDispChannel);
+        return;
+    }
+
+    //
     // Before freeing the CORE channel, make sure all satellite channels are
     // torn down. This is currently necessary on UNIX to deal with cases
     // where X (i.e. the userspace display driver) terminates before other

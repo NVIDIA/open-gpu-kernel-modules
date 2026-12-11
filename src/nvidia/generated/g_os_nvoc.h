@@ -374,6 +374,7 @@ void       osSpinLoop(void);
 NvU64      osGetMaxUserVa(void);
 NvU32      osGetCpuVaAddrShift(void);
 NvBool     osTdispIsEnabled(OBJGPU *pGpu);
+NvBool     osTdispIsTdiInRunState(OBJGPU *pGpu);
 NvU32      osGetCurrentProcess(void);
 void       osGetCurrentProcessName(char *, NvU32);
 NvU32      osGetCurrentPasid(void);
