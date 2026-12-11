@@ -43,18 +43,18 @@
 #endif
 
 #if defined(NV_LINUX) || defined(NV_BSD) || defined(NV_SUNOS)
-#define NV_BUILD_BRANCH_VERSION         "rel/gpu_drv/r620/VK621_20-3"
-#define NV_BUILD_CHANGELIST_NUM         (39582508)
+#define NV_BUILD_BRANCH_VERSION         "rel/gpu_drv/r620/VK621_20-4"
+#define NV_BUILD_CHANGELIST_NUM         (39699882)
 #define NV_BUILD_TYPE                   "Official"
-#define NV_BUILD_NAME                   "rel/gpu_drv/r620/VK621_20-3"
-#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39582508)
+#define NV_BUILD_NAME                   "rel/gpu_drv/r620/VK621_20-4"
+#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39699882)
 
 #else     /* Windows builds */
-#define NV_BUILD_BRANCH_VERSION         "VK621_20-164"
-#define NV_BUILD_CHANGELIST_NUM         (39582508)
+#define NV_BUILD_BRANCH_VERSION         "VK621_20-166"
+#define NV_BUILD_CHANGELIST_NUM         (39699882)
 #define NV_BUILD_TYPE                   "Official"
-#define NV_BUILD_NAME                   "621.51"
-#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39582508)
+#define NV_BUILD_NAME                   "621.61"
+#define NV_LAST_OFFICIAL_CHANGELIST_NUM (39699882)
 #define NV_BUILD_BRANCH_BASE_VERSION    R620
 #endif
 // End buildmeister python edited section
