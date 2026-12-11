@@ -322,6 +322,14 @@ typedef struct
 {
     /* Memory for task logging */
     MEMORY_DESCRIPTOR                  *pTaskLogDescriptor;
+
+    /*
+     * Radix3 page table describing pTaskLogDescriptor, for buffers that are
+     * allocated non-contiguously. NULL when the buffer is contiguous, which is
+     * also how the init argument encoding is chosen.
+     */
+    MEMORY_DESCRIPTOR                  *pTaskLogRadix3Descriptor;
+
     NvU64                              *pTaskLogBuffer;
     NvP64                               pTaskLogMappingPriv;
     NvU64                               id8;

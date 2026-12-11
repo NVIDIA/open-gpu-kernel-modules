@@ -454,6 +454,11 @@ confComputeApiCtrlCmdGpuGetVidmemSize_IMPL
              pHeap = pMemoryPartitionHeap;
     }
 
+    if (pHeap->pPmaObject == NULL)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
     pmaGetTotalProtectedMemory(pHeap->pPmaObject, &totalProtectedBytes);
     pmaGetTotalUnprotectedMemory(pHeap->pPmaObject, &totalUnprotectedBytes);
 

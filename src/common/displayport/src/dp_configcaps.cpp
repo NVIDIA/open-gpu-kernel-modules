@@ -176,10 +176,11 @@ void DPCDHALImpl::parseAndReadCaps()
 {
     NvU8 buffer[16];
     NvU8 byte = 0;
-    AuxRetry::status status;
+    AuxRetry::status status = AuxRetry::ack;
     unsigned retries = 16;
 
     NvU8 lttprIdx = 0;
+    bool bDpTunDiaReportsDp11 = false;
 
     caps.phyRepeaterCount = 0;
 
@@ -206,13 +207,50 @@ void DPCDHALImpl::parseAndReadCaps()
 
     configureDpTunnelBwAllocation();
 
-    if (caps.extendedRxCapsPresent)
+    if (isDpInTunnelingSupported() && bOverrideDpcdRevFromDia)
     {
-        status = bus.read(NV_DPCD14_EXTENDED_REV, &buffer[0], sizeof buffer, retries);
+        //
+        // Recomputed once the caps are read. Clear it so a failed read leaves no stale
+        // ESI path for the IRQ handler.
+        //
+        caps.supportsESI = false;
+
+        //
+        // This read re-latches the DIA register to the 00000h revision. If it fails,
+        // the DIA cannot be trusted, so fail the caps read and let the caller retry.
+        //
+        status = bus.read(NV_DPCD_REV, &byte, sizeof byte, retries);
+
+        if (AuxRetry::ack == status)
+        {
+            NvU32 diaDpcdRev = bus.getDirect()->getDpTunnelingDownstreamDpcdRev();
+
+            bDpTunDiaReportsDp11 =
+                (DRF_VAL(_DPCD, _REV, _MAJOR, diaDpcdRev) == NV_DPCD_REV_MAJOR_1) &&
+                (DRF_VAL(_DPCD, _REV, _MINOR, diaDpcdRev) == NV_DPCD_REV_MINOR_1);
+        }
+
+        if (bDpTunDiaReportsDp11)
+        {
+            DP_PRINTF(DP_NOTICE,
+                      "DPHAL> DP Tunneling DIA reports DPCD 1.1 sink, AUX reply was 0x%02x. "
+                      "Using 1.1 as policy rev, extendedRxCapsPresent %d -> 0.",
+                      byte, caps.extendedRxCapsPresent);
+
+            caps.extendedRxCapsPresent = false;
+        }
     }
-    else
+
+    if (AuxRetry::ack == status)
     {
-        status = bus.read(NV_DPCD_REV, &buffer[0], sizeof buffer, retries);
+        if (caps.extendedRxCapsPresent)
+        {
+            status = bus.read(NV_DPCD14_EXTENDED_REV, &buffer[0], sizeof buffer, retries);
+        }
+        else
+        {
+            status = bus.read(NV_DPCD_REV, &buffer[0], sizeof buffer, retries);
+        }
     }
 
     if (AuxRetry::ack != status)
@@ -222,6 +260,12 @@ void DPCDHALImpl::parseAndReadCaps()
         caps.revisionMajor = 0;
         dpcdOffline = true;
         return;
+    }
+
+    if (bDpTunDiaReportsDp11)
+    {
+        buffer[0] = (NvU8)(DRF_DEF(_DPCD, _REV, _MAJOR, _1) |
+                           DRF_DEF(_DPCD, _REV, _MINOR, _1));
     }
 
     // reset the faked dpcd flag since real LT should be possible now.
@@ -240,23 +284,6 @@ void DPCDHALImpl::parseAndReadCaps()
     {
         caps.revisionMajor = DRF_VAL(_DPCD, _REV, _MAJOR, buffer[0]);
         caps.revisionMinor = DRF_VAL(_DPCD, _REV, _MINOR, buffer[0]);
-
-        if (isDpInTunnelingSupported() && bOverrideDpcdRevFromDia)
-        {
-            NvU32 diaDpcdRev = bus.getDirect()->getDpTunnelingDownstreamDpcdRev();
-
-            if ((DRF_VAL(_DPCD, _REV, _MAJOR, diaDpcdRev) == NV_DPCD_REV_MAJOR_1) &&
-                (DRF_VAL(_DPCD, _REV, _MINOR, diaDpcdRev) == NV_DPCD_REV_MINOR_1))
-            {
-                DP_PRINTF(DP_NOTICE,
-                          "DPHAL> DP Tunneling DIA reports DPCD 1.1 sink, AUX reply was %d.%d. "
-                          "Using 1.1 as policy rev.",
-                          caps.revisionMajor, caps.revisionMinor);
-
-                caps.revisionMajor = NV_DPCD_REV_MAJOR_1;
-                caps.revisionMinor = NV_DPCD_REV_MINOR_1;
-            }
-        }
 
         if (isAtLeastVersion(1, 2))
         {

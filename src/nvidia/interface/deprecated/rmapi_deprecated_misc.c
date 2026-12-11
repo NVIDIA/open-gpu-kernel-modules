@@ -25,6 +25,7 @@
 #include "nvport/nvport.h"
 #include "deprecated/rmapi_deprecated.h"
 
+#include "class/cl0002.h"  // NV01_CONTEXT_DMA
 #include "class/cl0070.h"  // NV01_MEMORY_VIRTUAL/NV01_MEMORY_SYSTEM_DYNAMIC
 
 #include "ctrl/ctrl0002.h" // NV01_CONTEXT_DMA_FROM_MEMORY

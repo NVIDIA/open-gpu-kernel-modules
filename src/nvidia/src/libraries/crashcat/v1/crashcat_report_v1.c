@@ -22,6 +22,7 @@
  */
 
 #define NVOC_CRASHCAT_REPORT_H_PRIVATE_ACCESS_ALLOWED
+
 #include "crashcat/crashcat_report.h"
 #include "crashcat/crashcat_engine.h"
 #include "utils/nvassert.h"

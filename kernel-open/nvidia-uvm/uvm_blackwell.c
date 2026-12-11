@@ -81,6 +81,8 @@ void uvm_hal_blackwell_arch_init_properties(uvm_parent_gpu_t *parent_gpu)
 
     parent_gpu->access_bits_supported = true;
 
+    parent_gpu->thrashing_lapse_adjustment_supported = true;
+
     // Blackwell has a physical translation prefetcher, meaning SW must assume
     // that any physical ATS translation can be fetched at any time. The
     // specific behavior and impact differs with non-PASID ATS support, but

@@ -46,11 +46,6 @@
 #include <linux/iommu.h>
 #include <linux/kthread.h>
 
-#if defined(NV_SEQ_READ_ITER_PRESENT)
-#include <linux/seq_file.h>
-#include <linux/kernfs.h>
-#endif
-
 #include "detect-self-hosted.h"
 
 #if !defined(NV_BUS_TYPE_HAS_IOMMU_OPS)
@@ -464,68 +459,6 @@ static NvBool nv_treat_missing_irq_as_error(void)
 #endif
 }
 
-static void nv_get_pci_sysfs_config
-(
-    struct pci_dev *pci_dev,
-    nv_linux_state_t *nvl
-)
-{
-#if NV_FILESYSTEM_ACCESS_AVAILABLE
-    char filename[50];
-    int ret;
-
-    ret = snprintf(filename, sizeof(filename),
-                   "/sys/bus/pci/devices/%04x:%02x:%02x.0/config",
-                   NV_PCI_DOMAIN_NUMBER(pci_dev),
-                   NV_PCI_BUS_NUMBER(pci_dev),
-                   NV_PCI_SLOT_NUMBER(pci_dev));
-    if (ret > 0 && ret < sizeof(filename))
-    {
-        struct file *file = filp_open(filename, O_RDONLY, 0);
-        if (!IS_ERR(file))
-        {
-#if defined(NV_SEQ_READ_ITER_PRESENT)
-            /*
-             * Sanity check for confirming if file path is mounted over
-             * sysfs file system.
-             */
-            if ((file->f_inode != NULL) && (file->f_inode->i_sb != NULL) &&
-                (strcmp(file->f_inode->i_sb->s_id, "sysfs") == 0))
-            {
-                struct seq_file *sf = file->private_data;
-
-                /*
-                 * Sanity check for confirming if 'file->private_data'
-                 * actually points to 'struct seq_file'.
-                 */
-                if ((sf != NULL) && (sf->file == file) && (sf->op == NULL))
-                {
-                    struct kernfs_open_file *of = sf->private;
-
-                    /*
-                     * Sanity check for confirming if 'sf->private'
-                     * actually points to 'struct kernfs_open_file'.
-                     */
-                    if ((of != NULL) && (of->file == file) &&
-                        (of->seq_file == sf))
-                    {
-                        nvl->sysfs_config_file = file;
-                    }
-                }
-            }
-
-            if (nvl->sysfs_config_file == NULL)
-            {
-                filp_close(file, NULL);
-            }
-#else
-            nvl->sysfs_config_file = file;
-#endif
-        }
-    }
-#endif
-}
-
 static int nv_resize_pcie_bars(struct pci_dev *pci_dev) {
 #if defined(NV_PCI_REBAR_GET_POSSIBLE_SIZES_PRESENT)
     u16 cmd;
@@ -933,32 +866,6 @@ failed:
     return;
 }
 
-
-static void nv_init_dynamic_power_management
-(
-    nvidia_stack_t *sp,
-    struct pci_dev *pci_dev
-)
-{
-    nv_linux_state_t *nvl = pci_get_drvdata(pci_dev);
-    nv_state_t *nv = NV_STATE_PTR(nvl);
-    NvBool pr3_acpi_method_present = NV_FALSE;
-
-    nvl->sysfs_config_file = NULL;
-
-    nv_get_pci_sysfs_config(pci_dev, nvl);
-
-    if (nv_get_hypervisor_type() != OS_HYPERVISOR_UNKNOWN)
-    {
-        pr3_acpi_method_present = nv_acpi_power_resource_method_present(pci_dev);
-    }
-    else if (pci_dev->bus && pci_dev->bus->self)
-    {
-        pr3_acpi_method_present = nv_acpi_power_resource_method_present(pci_dev->bus->self);
-    }
-
-    rm_init_dynamic_power_management(sp, nv, pr3_acpi_method_present);
-}
 
 static void nv_init_tegra_gpu_pg_mask(nvidia_stack_t *sp, struct pci_dev *pci_dev)
 {
@@ -1475,7 +1382,7 @@ nv_pci_probe_body
     // Support dynamic power management if device is a tegra PCI iGPU
     rm_init_tegra_dynamic_power_management(sp, nv);
 #endif
-    nv_init_dynamic_power_management(sp, pci_dev);
+    nv_pm_init_dynamic(sp, pci_dev);
 
     nv_init_tegra_gpu_pg_mask(sp, pci_dev);
 
@@ -1628,6 +1535,7 @@ err_remove_minor:
     UNLOCK_NV_LINUX_DEVICES();
 err_add_device:
     rm_cleanup_dynamic_power_management(sp, nv);
+    nv_pm_deinit_dynamic(nvl);
     pm_vt_switch_unregister(nvl->dev);
     nv_linux_stop_open_q(nvl);
 err_gpu_lost:
@@ -1895,11 +1803,7 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
         nv_dev_free_stacks(nvl);
     }
 
-    if (nvl->sysfs_config_file != NULL)
-    {
-        filp_close(nvl->sysfs_config_file, NULL);
-        nvl->sysfs_config_file = NULL;
-    }
+    nv_pm_deinit_dynamic(nvl);
 
     if (atomic64_read(&nvl->usage_count) == 0)
     {

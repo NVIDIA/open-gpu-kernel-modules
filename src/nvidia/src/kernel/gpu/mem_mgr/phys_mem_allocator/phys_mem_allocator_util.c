@@ -33,6 +33,7 @@
 #include "os/os.h"
 #else
 #include "pma_test_stubs.h"
+#define DBG_RMMSG_CHECK(level) 1
 
 NV_STATUS scrubCheck(OBJMEMSCRUB *pScrubber, PSCRUB_NODE *ppList, NvU64 *size)
 {
@@ -79,7 +80,7 @@ findRegionID(PMA *pPma, NvU64 address)
     return 0;
 }
 
-
+#if NV_PRINTF_ENABLED
 void
 pmaPrintBlockStatus(PMA_PAGESTATUS blockStatus)
 {
@@ -127,16 +128,23 @@ pmaPrintBlockStatus(PMA_PAGESTATUS blockStatus)
 
     NV_PRINTF_EX(NV_PRINTF_MODULE, LEVEL_INFO, "\n");
 }
+#endif // NV_PRINTF_ENABLED
 
 void
 pmaRegionPrint(PMA *pPma, PMA_REGION_DESCRIPTOR *pRegion, void *pMap)
 {
+#if NV_PRINTF_ENABLED
     NvU32 i;
     PMA_PAGESTATUS currStatus, blockStatus = STATE_FREE;
     NvU64 addrBase, addrLimit, numFrames, blockStart = 0;
 
     NV_ASSERT(pRegion != NULL);
     NV_ASSERT(pMap != NULL);
+
+    if (DBG_RMMSG_CHECK(LEVEL_INFO) == 0)
+    {
+        return;
+    }
 
     (void)blockStart; //Silence the compiler
 
@@ -167,6 +175,7 @@ pmaRegionPrint(PMA *pPma, PMA_REGION_DESCRIPTOR *pRegion, void *pMap)
     }
     NV_PRINTF(LEVEL_INFO, "%8llx..%8x: ", blockStart, i-1);
     pmaPrintBlockStatus(blockStatus);
+#endif // NV_PRINTF_ENABLED
 }
 
 NvBool

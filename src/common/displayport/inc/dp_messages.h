@@ -129,6 +129,7 @@ namespace DisplayPort
         void onDownReplyReceived(bool status, EncodedMessage * message);
         void transmitAwaitingDownRequests();
         void transmitAwaitingUpReplies();
+        void clearOutstandingMessages(List & messageList);
 
         // IncomingTransactionManager
         void messagedReceived(IncomingTransactionManager * from, EncodedMessage * message);
@@ -139,10 +140,13 @@ namespace DisplayPort
         void cancelAll(Message * message);
         void clearSink(Message * message);
 
-        void pause()
-        {
-            isPaused = true;
-        }
+        //
+        // Mark MessageManager paused (e.g. suspendSystem). Outstanding messages
+        // are failed back to their owners, then their sinks/timers are cleared so
+        // discovery retries cannot virtual-call into freed sinks after pause.
+        // See bug 6612564.
+        //
+        void pause();
 
         void clearPendingMsg()
         {

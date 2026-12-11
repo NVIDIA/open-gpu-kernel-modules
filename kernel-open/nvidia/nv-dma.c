@@ -324,7 +324,7 @@ void nv_destroy_dma_map_scatterlist(nv_dma_map_t *dma_map)
     os_free_mem(dma_map->mapping.discontig.submaps);
 }
 
-static void nv_load_dma_map_scatterlist(
+static NV_STATUS nv_load_dma_map_scatterlist(
     nv_dma_map_t *dma_map,
     NvU64 *va_array
 )
@@ -351,6 +351,8 @@ static void nv_load_dma_map_scatterlist(
             }
         }
     }
+
+    return NV_OK;
 }
 
 static NV_STATUS nv_dma_map_scatterlist(
@@ -379,7 +381,12 @@ static NV_STATUS nv_dma_map_scatterlist(
         return status;
     }
 
-    nv_load_dma_map_scatterlist(dma_map, va_array);
+    status = nv_load_dma_map_scatterlist(dma_map, va_array);
+    if (status != NV_OK)
+    {
+        nv_dma_unmap_scatterlist(dma_map);
+        return status;
+    }
 
     for (i = 0; i < dma_map->page_count; i++)
     {

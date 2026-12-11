@@ -28,11 +28,21 @@
 
 import os
 import re
+import sys
 import gzip
 import struct
 
 class MyException(Exception):
-    pass
+    # Remember the filename and line number
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Frame 1 is the caller of __init__, which is the 'raise' statement
+        frame = sys._getframe(1)
+        self.filename = os.path.splitext(os.path.basename(frame.f_code.co_filename))[0]
+        self.lineno = frame.f_lineno
+
+    def __str__(self):
+        return f"{self.filename}:{self.lineno}: {super().__str__()}"
 
 def round_up_to_base(x, base = 10):
     return x + (base - x) % base
@@ -236,17 +246,95 @@ def is_supported(gpu):
     return True
 
 # Create a symlink, deleting the existing file/link if necessary
-def symlink(dest, source, target_is_directory = False):
+def symlink(dest: str, source: str, target_is_directory = False):
     import errno
 
+    # To ensure clean symlinks, remove any trailing slashes that may have
+    # been added because of format strings.
+    source = source.rstrip("/")
+    dest = dest.rstrip("/")
+
+    # If `source` exists and is a directory, then something is wrong and
+    # we cannot continue.  This might occur if the script is re-run with a
+    # different OpenRM version but without cleaning the target, but it usually
+    # indicates a bug in the code.
+    if os.path.isdir(source) and not os.path.islink(source):
+        raise MyException(f"symlink source {source} already exists as a normal directory")
+
+    if os.path.isabs(dest):
+        # We can verify that the target exists if it's an absolute path
+        if not os.path.exists(dest):
+            raise MyException(f"symlink target {dest} for {source} does not exist")
+
+        start = os.path.dirname(os.path.abspath(source))
+        relative = os.path.relpath(dest, start = start)
+
+        # Both paths must share a common root, or this relative path will not
+        # name the target.  That holds only while every caller builds from
+        # `outputpath`, so confirm it rather than assume it.
+        candidate = os.path.join(start, relative)
+        if not os.path.exists(candidate) or not os.path.samefile(candidate, dest):
+            raise MyException(f"symlink {source} -> {relative} would not resolve to {dest}")
+
+        dest = relative
+
     try:
-        os.symlink(dest, source, target_is_directory = target_is_directory)
+        os.symlink(dest, source, target_is_directory)
     except OSError as e:
-        if e.errno == errno.EEXIST:
-            os.remove(source)
-            os.symlink(dest, source, target_is_directory = target_is_directory)
-        else:
-            raise e
+        if e.errno != errno.EEXIST:
+            raise
+        # If the symlink already exists (EEXIST), then just remove it and replace it.
+        os.remove(source)
+        os.symlink(dest, source, target_is_directory)
+
+# If every file in the first directory is a symlink to a file in the second
+# directory, replace the first directory with a symlink to the second.  A link
+# that points somewhere else is also acceptable if the second directory has a
+# link of the same name to the same file.  Both paths must be absolute.
+# Returns True when the directory was replaced.
+def symlink_dirs_if_linked(first: str, second: str) -> bool:
+    if not os.path.isabs(first) or not os.path.isabs(second):
+        raise MyException(f"symlink_dir_if_linked requires absolute paths: {first} and {second}")
+
+    if not os.path.isdir(first) or not os.path.isdir(second):
+        raise MyException(f"symlink_dir_if_linked requires two directories: {first} and {second}")
+
+    # isdir() follows symlinks.  A first path that is already a link must be
+    # left alone: scanning it would list the target directory.
+    if os.path.islink(first) or os.path.samefile(first, second):
+        return False
+
+    entries = list(os.scandir(first))
+    if len(entries) == 0:
+        return False
+
+    for entry in entries:
+        if not entry.is_symlink():
+            return False
+
+        resolved = os.path.realpath(entry.path)
+        if not os.path.isfile(resolved):
+            return False
+
+        parent = os.path.dirname(resolved)
+        # Normally the link names a file whose parent is the second directory.
+        if os.path.isdir(parent) and os.path.samefile(parent, second):
+            continue
+
+        # The link may also point outside the second directory, as long as the
+        # entry of the same name there is a link to the same file.  Replacing
+        # the first directory then preserves what the link resolves to.
+        counterpart = os.path.join(second, entry.name)
+        if not os.path.islink(counterpart) or not os.path.isfile(counterpart):
+            return False
+        if not os.path.samefile(resolved, counterpart):
+            return False
+
+    for entry in entries:
+        os.remove(entry.path)
+    os.rmdir(first)
+    symlink(second, first, target_is_directory = True)
+    return True
 
 # Verify the .run file and extract its contents to the given temp directory
 def extract_run_file(runfile, tempdir):

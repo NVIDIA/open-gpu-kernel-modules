@@ -6690,6 +6690,7 @@ kmigmgrSetMIGState_FWCLIENT
     KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
     NvBool bPrevMIGState = pKernelMIGManager->bMIGEnabled;
+    NvBool bRestoreInternalChannels = NV_FALSE;
 
     if (bEnable)
     {
@@ -6881,16 +6882,22 @@ cleanup_disableNvlink:
         }
 
 cleanup_createPartitionCheck:
-        if (!bUnload)
+        bRestoreInternalChannels = NV_TRUE;
+
+cleanup_destroyInternalChannels:
+
+        // Set kmigmgr state to reflect MIG disabled while reconfiguring for NON-MIG
+        pKernelMIGManager->bMIGEnabled = NV_FALSE;
+
+        // Return to non-MIG CE mappings before restoring internal channels.
+        kmigmgrApplyDefaultCeMappings_HAL(pGpu, pKernelMIGManager);
+
+        if (!bUnload && bRestoreInternalChannels)
         {
             // Init top level scrubber if it existed before
             NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(rmStatus,
                 memmgrInitInternalChannels(pGpu, pMemoryManager));
         }
-cleanup_destroyInternalChannels:
-
-        // Set kmigmgr state to reflect MIG disabled while reconfiguring for NON-MIG
-        pKernelMIGManager->bMIGEnabled = NV_FALSE;
 
         if (!bUnload)
         {
@@ -6917,9 +6924,6 @@ cleanup_destroyInternalChannels:
                 }
             }
         }
-
-        // Return to non-MIG CE Mappings
-        kmigmgrApplyDefaultCeMappings_HAL(pGpu, pKernelMIGManager);
 
         //
         // Restore previous kmigmgr MIG state. kmigmgrSetMIGState should not

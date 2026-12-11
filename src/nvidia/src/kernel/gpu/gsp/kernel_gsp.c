@@ -4596,6 +4596,12 @@ _kgspFreeLibosLoggingStructures
             pLog->pTaskLogMappingPriv = NULL;
         }
 
+        if (pLog->pTaskLogRadix3Descriptor != NULL)
+        {
+            memdescDestroy(pLog->pTaskLogRadix3Descriptor);
+            pLog->pTaskLogRadix3Descriptor = NULL;
+        }
+
         if (pLog->pTaskLogDescriptor != NULL)
         {
             memdescFree(pLog->pTaskLogDescriptor);
@@ -4622,6 +4628,7 @@ _setupLogBufferBaremetal
     NvU32 size,
     const char *elfSectionName,
     NvBool bEnableNvlog,
+    NvBool bRadix3,
     NvU64 flags
 )
 {
@@ -4631,13 +4638,17 @@ _setupLogBufferBaremetal
     NvP64 pVa = NvP64_NULL;
     NvP64 pPriv = NvP64_NULL;
 
-    // Setup logging memory for each task.
+    //
+    // Setup logging memory for each task. Buffers described by a radix3 page
+    // table do not need to be physically contiguous, since the consuming task
+    // walks the table to rebuild a contiguous VA range.
+    //
     NV_ASSERT_OK_OR_GOTO(nvStatus,
         memdescCreate(&pLog->pTaskLogDescriptor,
                         pGpu,
                         size,
                         RM_PAGE_SIZE,
-                        NV_TRUE, ADDR_SYSMEM, NV_MEMORY_CACHED,
+                        !bRadix3, ADDR_SYSMEM, NV_MEMORY_CACHED,
                         flags),
         exit);
 
@@ -4657,8 +4668,13 @@ _setupLogBufferBaremetal
     pLog->pTaskLogMappingPriv = pPriv;
     portMemSet(pLog->pTaskLogBuffer, 0, memdescGetSize(pLog->pTaskLogDescriptor));
 
-    // Pass the GPA for the log buffer in the log buffer, after the put pointer.
-    pLog->pTaskLogBuffer[1] = memdescGetPhysAddr(pLog->pTaskLogDescriptor, AT_GPU, 0);
+    if (bRadix3)
+    {
+        NV_ASSERT_OK_OR_GOTO(nvStatus,
+            kgspCreateRadix3(pGpu, pKernelGsp, &pLog->pTaskLogRadix3Descriptor,
+                             pLog->pTaskLogDescriptor, NULL, 0),
+            exit);
+    }
 
     pLog->id8 = _kgspGenerateInitArgId(szMemoryId);
 
@@ -4717,20 +4733,27 @@ _kgspInitLibosLoggingStructures
         taskMnocLogSize = NV_REG_STR_RM_GSP_LOG_BUFFER_SIZE_TASK_MNOC_DEFAULT;
     }
 
+    //
+    // U-mode libos tasks link the radix3 walker, so their log buffers need not
+    // be contiguous. The libos kernel (LOGKRNL, LOGDBG) and the init partition
+    // (LOGROOT) have no walker yet, so those stay contiguous -- LOGROOT is a
+    // single page anyway.
+    //
     const struct
     {
         nv_firmware_task_t taskId;
         NvU32       size;
         NvBool      bEnableNvlog;
+        NvBool      bRadix3;
     } logInitValues[] =
     {
-        {NV_FIRMWARE_TASK_INIT,  taskInitLogSize, NV_TRUE},
-        {NV_FIRMWARE_TASK_INTR,  taskIntrLogSize, NV_TRUE},
-        {NV_FIRMWARE_TASK_RM,    taskRmLogSize, NV_TRUE},
-        {NV_FIRMWARE_TASK_MNOC,  taskMnocLogSize, NV_TRUE},
-        {NV_FIRMWARE_TASK_DEBUG, 0x10000, NV_FALSE}, // 64KB task debugger debug log
-        {NV_FIRMWARE_TASK_ROOT,             0x1000,  NV_TRUE},
-        {NV_FIRMWARE_TASK_RM_STATE_MONITOR, 0x1000,  NV_TRUE},  // 64KB RM state monitor log on release builds
+        {NV_FIRMWARE_TASK_INIT,  taskInitLogSize, NV_TRUE, NV_TRUE},
+        {NV_FIRMWARE_TASK_INTR,  taskIntrLogSize, NV_TRUE, NV_TRUE},
+        {NV_FIRMWARE_TASK_RM,    taskRmLogSize, NV_TRUE, NV_TRUE},
+        {NV_FIRMWARE_TASK_MNOC,  taskMnocLogSize, NV_TRUE, NV_TRUE},
+        {NV_FIRMWARE_TASK_DEBUG, 0x10000, NV_FALSE, NV_FALSE}, // 64KB task debugger debug log
+        {NV_FIRMWARE_TASK_ROOT,             0x1000,  NV_TRUE, NV_FALSE},
+        {NV_FIRMWARE_TASK_RM_STATE_MONITOR, 0x1000,  NV_TRUE, NV_TRUE},  // 64KB RM state monitor log on release builds
     };
 
     ct_assert(NV_ARRAY_ELEMENTS(logInitValues) <= LIBOS_LOG_MAX_LOGS);
@@ -4779,6 +4802,7 @@ _kgspInitLibosLoggingStructures
             logInitValues[idx].size,
             pInfo->elf_section_name,
             logInitValues[idx].bEnableNvlog,
+            logInitValues[idx].bRadix3,
             flags
         );
 
@@ -4803,6 +4827,7 @@ _kgspInitLibosLoggingStructures
                     0x10000,
                     pInfo->elf_section_name,
                     NV_TRUE,
+                    NV_FALSE, // the libos kernel does not walk radix3 tables
                     flags
                 );
 
@@ -7401,6 +7426,7 @@ kgspPopulateGspRmInitArgs_IMPL
         pGspArgs->bindataArgs.radix3 = memdescGetPhysAddr(pKernelGsp->pExternalBindata, AT_GPU, 0);
         pGspArgs->bindataArgs.size = pKernelGsp->externalBindataSize;
     }
+
 }
 
 /*!
@@ -8340,15 +8366,26 @@ kgspSetupLibosInitArgs_IMPL
 
     // Add memory areas for logging each LIBOS task.
     // @note LOGINIT must be first for early init logging to work.
-    // @note: These should be switched to radix regions to remove the need
-    //        for large apertures in the RM task for logging.
     for (idx = 0; idx < kgspGetLogCount(pKernelGsp); idx++)
     {
-        pLibosInitArgs[idx].kind = LIBOS_MEMORY_REGION_CONTIGUOUS;
+        RM_LIBOS_LOG_MEM *pLog = &pKernelGsp->rmLibosLogMem[idx];
+
+        //
+        // A buffer that was allocated non-contiguously is handed over as the
+        // physical address of its radix3 page table, which the consuming task
+        // walks. Buffers whose consumer cannot walk a table are contiguous and
+        // are handed over directly.
+        //
+        NvBool bRadix3 = (pLog->pTaskLogRadix3Descriptor != NULL);
+
+        pLibosInitArgs[idx].kind = bRadix3 ? LIBOS_MEMORY_REGION_RADIX3
+                                           : LIBOS_MEMORY_REGION_CONTIGUOUS;
         pLibosInitArgs[idx].loc  = LIBOS_MEMORY_REGION_LOC_SYSMEM;
-        pLibosInitArgs[idx].id8  = pKernelGsp->rmLibosLogMem[idx].id8;
-        pLibosInitArgs[idx].pa   = pKernelGsp->rmLibosLogMem[idx].pTaskLogBuffer[1];
-        pLibosInitArgs[idx].size = memdescGetSize(pKernelGsp->rmLibosLogMem[idx].pTaskLogDescriptor);
+        pLibosInitArgs[idx].id8  = pLog->id8;
+        pLibosInitArgs[idx].pa   = memdescGetPhysAddr(bRadix3 ? pLog->pTaskLogRadix3Descriptor
+                                                              : pLog->pTaskLogDescriptor,
+                                                      AT_GPU, 0);
+        pLibosInitArgs[idx].size = memdescGetSize(pLog->pTaskLogDescriptor);
         if (!pKernelGsp->bGspLoggingEnabled)
             pLibosInitArgs[idx].size = 0;
     }

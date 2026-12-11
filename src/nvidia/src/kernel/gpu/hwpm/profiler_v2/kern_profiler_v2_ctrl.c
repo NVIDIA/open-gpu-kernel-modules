@@ -172,10 +172,12 @@ physical_control:
     {
         return _issueRpcToHost(pGpu);
     }
-
-    status = pRmApi->Control(pRmApi, hClient, hObject,
-                             NVB0CC_CTRL_CMD_INTERNAL_BIND_PM_RESOURCES,
-                             NULL, 0);
+    else
+    {
+        status = pRmApi->Control(pRmApi, hClient, hObject,
+                                 NVB0CC_CTRL_CMD_INTERNAL_BIND_PM_RESOURCES,
+                                 NULL, 0);
+    }
     if (status != NV_OK && pCntMem != NULL && pBufMem != NULL)
     {
         pCntMem->pMemDesc->bRmExclusiveUse = NV_FALSE;
