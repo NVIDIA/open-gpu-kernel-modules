@@ -8290,6 +8290,7 @@ void ConnectorImpl::disconnectDeviceList()
 void ConnectorImpl::setClientForcedConnected(bool enabled)
 {
     bClientForcedConnected = enabled;
+    hal->setVirtualSinkDpcdFallback(enabled);
 }
 
 // status == true: attach, == false: detach
