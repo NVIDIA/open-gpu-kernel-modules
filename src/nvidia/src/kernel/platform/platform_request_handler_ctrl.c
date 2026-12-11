@@ -2115,6 +2115,14 @@ _pfmreqhndlrUpdatePpmdLimit
         &counterVal);
     if (status != NV_OK)
     {
+        if ((status == NV_ERR_INVALID_DATA) || (status == NV_ERR_NOT_SUPPORTED))
+        {
+            // Per spec (see pfmreqhndlrGetPerfSensorCounterById_IMPL), the
+            // PPMD sensor may be intermittently unavailable. Keep the
+            // cached mode and retry on the next status-change event;
+            // every other caller treats this return as "unavailable".
+            return NV_OK;
+        }
         NV_ASSERT_OK_FAILED("PlatformRequestHandler failed to get platform power mode from SBIOS", status);
         goto _pfmreqhndlrUpdatePpmdLimit_exit;
     }
@@ -2172,6 +2180,13 @@ _pfmreqhndlrUpdateTgpuLimit
 
     if (status != NV_OK)
     {
+        if ((status == NV_ERR_INVALID_DATA) || (status == NV_ERR_NOT_SUPPORTED))
+        {
+            // TGPU sensor intermittently unavailable (see PPMD path);
+            // keep the current/VBIOS target temp and retry on the
+            // next status-change event.
+            return NV_OK;
+        }
         NV_ASSERT_OK_FAILED("PlatformRequestHandler failed to get target temp from SBIOS", status);
         return status;
     }
