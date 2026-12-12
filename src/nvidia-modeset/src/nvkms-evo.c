@@ -8793,8 +8793,13 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
          * DP-MST allows to attach more than one heads/stream to single DP
          * connector, and there is no way to convey that DP-MST configuration to
          * next driver load; therefore disallow DP-MST.
+         *
+         * Skip this if allocating the LUTs failed: blanking the heads
+         * programs the default output LUT, which doesn't exist.
          */
-        nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        if (pDevEvo->lut.defaultLut != NULL) {
+            nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        }
 
         nvEvoUnregisterSurface(pDevEvo, pDevEvo->pNvKmsOpenDev,
                                pDevEvo->fbConsoleSurfaceHandle,
