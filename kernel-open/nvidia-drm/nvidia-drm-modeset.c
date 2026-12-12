@@ -48,6 +48,7 @@
 #endif
 
 #include <linux/dma-fence.h>
+#include <linux/list.h>
 
 struct nv_drm_atomic_state {
     struct NvKmsKapiRequestedModeSetConfig config;
@@ -158,10 +159,25 @@ static int __nv_drm_put_back_post_fence_fd(
     return ret;
 }
 
+/*
+ * entry is owned solely by the committing thread's stack-local
+ * pending_semaphores list prior to hand-off or rollback; the fence callback
+ * never traverses it. The plane state's original fence reference is consumed
+ * by __nv_drm_plane_fence_cb() (or dropped by rollback if callback removal
+ * succeeds), while fence_data->fence holds a separate reference for the
+ * committing thread across callback removal and hand-off.
+ */
 struct nv_drm_plane_fence_cb_data {
     struct dma_fence_cb dma_fence_cb;
+    struct list_head entry;
     struct nv_drm_device *nv_dev;
+    struct dma_fence *fence;
+    struct NvKmsKapiLayerRequestedConfig *plane_req_config;
     NvU32 semaphore_index;
+    bool cb_registered;
+    bool completed;
+    bool canceled;
+    bool handed_off;
 };
 
 static void
@@ -173,17 +189,101 @@ __nv_drm_plane_fence_cb(
     struct nv_drm_plane_fence_cb_data *fence_data =
         container_of(cb_data, typeof(*fence_data), dma_fence_cb);
     struct nv_drm_device *nv_dev = fence_data->nv_dev;
+    unsigned long flags;
+    bool free_now;
 
     dma_fence_put(fence);
-    nvKms->signalDisplaySemaphore(nv_dev->pDevice, fence_data->semaphore_index);
-    nv_drm_free(fence_data);
+
+    spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
+    if (!fence_data->canceled) {
+        nvKms->signalDisplaySemaphore(nv_dev->pDevice,
+                                      fence_data->semaphore_index);
+    }
+    fence_data->completed = true;
+    free_now = fence_data->handed_off;
+    spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
+
+    if (free_now) {
+        nv_drm_free(fence_data);
+    }
+}
+
+static void
+nv_drm_commit_pending_semaphores(struct list_head *pending_semaphores)
+{
+    struct nv_drm_plane_fence_cb_data *fence_data, *tmp;
+
+    list_for_each_entry_safe(fence_data, tmp, pending_semaphores, entry) {
+        struct nv_drm_device *nv_dev = fence_data->nv_dev;
+        unsigned long flags;
+        bool free_now;
+
+        list_del(&fence_data->entry);
+        dma_fence_put(fence_data->fence);
+        fence_data->fence = NULL;
+
+        spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
+        free_now = fence_data->completed;
+        if (!free_now) {
+            fence_data->handed_off = true;
+        }
+        spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
+
+        if (free_now) {
+            nv_drm_free(fence_data);
+        }
+    }
+}
+
+static void
+nv_drm_cancel_pending_semaphores(struct list_head *pending_semaphores)
+{
+    struct nv_drm_plane_fence_cb_data *fence_data, *tmp;
+
+    list_for_each_entry_safe(fence_data, tmp, pending_semaphores, entry) {
+        struct nv_drm_device *nv_dev = fence_data->nv_dev;
+        struct dma_fence *fence = fence_data->fence;
+        unsigned long flags;
+        bool removed = false;
+        bool free_now = true;
+
+        list_del(&fence_data->entry);
+        fence_data->plane_req_config->config.syncParams.semaphoreSpecified =
+            false;
+        fence_data->plane_req_config->config.syncParams.u.semaphore.index = 0;
+
+        if (fence_data->cb_registered) {
+            removed = dma_fence_remove_callback(fence,
+                                                &fence_data->dma_fence_cb);
+        }
+
+        spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
+        if (!removed && !fence_data->completed) {
+            fence_data->canceled = true;
+            fence_data->handed_off = true;
+            free_now = false;
+        }
+        nvKms->cancelDisplaySemaphore(nv_dev->pDevice,
+                                      fence_data->semaphore_index);
+        spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
+
+        if (removed) {
+            dma_fence_put(fence);
+        }
+        dma_fence_put(fence);
+
+        if (free_now) {
+            nv_drm_free(fence_data);
+        }
+    }
 }
 
 static int __nv_drm_convert_in_fences(
     struct nv_drm_device *nv_dev,
     nv_drm_atomic_state_base_t *state,
     struct drm_crtc *crtc,
-    struct drm_crtc_state *crtc_state)
+    struct drm_crtc_state *crtc_state,
+    struct list_head *pending_semaphores)
 {
     struct drm_plane *plane = NULL;
     struct drm_plane_state *plane_state = NULL;
@@ -192,11 +292,13 @@ static int __nv_drm_convert_in_fences(
     struct NvKmsKapiHeadRequestedConfig *head_req_config =
         &to_nv_crtc_state(crtc_state)->req_config;
     struct nv_drm_plane_fence_cb_data *fence_data;
-    uint32_t semaphore_index;
+    unsigned long flags;
+    uint32_t semaphore_index = 0;
     uint32_t idx_count;
     int ret, i;
 
-    if (!crtc_state->active) {
+    if (!crtc_state->active ||
+        (head_req_config->modeSetConfig.numDisplays == 0)) {
         return 0;
     }
 
@@ -234,13 +336,13 @@ static int __nv_drm_convert_in_fences(
                 plane_req_config->config.syncParams.preSyncptSpecified = true;
                 continue;
             }
-
-            if (dma_fence_is_signaled(plane_state->fence)) {
-                dma_fence_put(plane_state->fence);
-                plane_state->fence = NULL;
-                continue;
-            }
 #endif
+        }
+
+        if (dma_fence_is_signaled(plane_state->fence)) {
+            dma_fence_put(plane_state->fence);
+            plane_state->fence = NULL;
+            continue;
         }
 
         /*
@@ -252,12 +354,14 @@ static int __nv_drm_convert_in_fences(
             return -EINVAL;
         }
 
+        spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
         for (idx_count = 0; idx_count < nv_dev->display_semaphores.count; idx_count++) {
             semaphore_index = nv_drm_next_display_semaphore(nv_dev);
             if (nvKms->tryInitDisplaySemaphore(nv_dev->pDevice, semaphore_index)) {
                 break;
             }
         }
+        spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
 
         if (idx_count == nv_dev->display_semaphores.count) {
             NV_DRM_DEV_LOG_ERR(
@@ -270,49 +374,53 @@ static int __nv_drm_convert_in_fences(
             return -EAGAIN;
         }
 
-        plane_req_config->config.syncParams.semaphoreSpecified = true;
-        plane_req_config->config.syncParams.u.semaphore.index = semaphore_index;
-
         fence_data = nv_drm_calloc(1, sizeof(*fence_data));
 
         if (!fence_data) {
             NV_DRM_DEV_LOG_ERR(
                 nv_dev,
                 "Failed to allocate callback data for plane fence");
+            spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
             nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
+            spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
             return -ENOMEM;
         }
 
+        plane_req_config->config.syncParams.semaphoreSpecified = true;
+        plane_req_config->config.syncParams.u.semaphore.index = semaphore_index;
+
         fence_data->nv_dev = nv_dev;
+        fence_data->fence = dma_fence_get(plane_state->fence);
+        fence_data->plane_req_config = plane_req_config;
         fence_data->semaphore_index = semaphore_index;
+        list_add_tail(&fence_data->entry, pending_semaphores);
 
         ret = dma_fence_add_callback(plane_state->fence,
                                      &fence_data->dma_fence_cb,
                                      __nv_drm_plane_fence_cb);
 
         switch (ret) {
+        case 0:
+            fence_data->cb_registered = true;
+            plane_state->fence = NULL;
+            break;
         case -ENOENT:
             /* The fence is already signaled */
             __nv_drm_plane_fence_cb(plane_state->fence,
                                     &fence_data->dma_fence_cb);
-#if defined(fallthrough)
-            fallthrough;
-#else
-            /* Fallthrough */
-#endif
-        case 0:
-            /*
-             * The plane state's fence reference has either been consumed or
-             * belongs to the outstanding callback now.
-             */
             plane_state->fence = NULL;
             break;
         default:
             NV_DRM_DEV_LOG_ERR(
                 nv_dev,
                 "Failed plane fence callback registration");
-            /* Fence callback registration failed */
+            list_del(&fence_data->entry);
+            plane_req_config->config.syncParams.semaphoreSpecified = false;
+            plane_req_config->config.syncParams.u.semaphore.index = 0;
+            spin_lock_irqsave(&nv_dev->display_semaphores.lock, flags);
             nvKms->cancelDisplaySemaphore(nv_dev->pDevice, semaphore_index);
+            spin_unlock_irqrestore(&nv_dev->display_semaphores.lock, flags);
+            dma_fence_put(fence_data->fence);
             nv_drm_free(fence_data);
             return ret;
         }
@@ -410,6 +518,7 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
     struct NvKmsKapiModeSetReplyConfig reply_config = { };
     struct drm_crtc *crtc;
     struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+    LIST_HEAD(pending_semaphores);
     int i;
     int ret;
 
@@ -478,9 +587,11 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
             ret = __nv_drm_convert_in_fences(nv_dev,
                                              state,
                                              crtc,
-                                             new_crtc_state);
+                                             new_crtc_state,
+                                             &pending_semaphores);
 
             if (ret != 0) {
+                nv_drm_cancel_pending_semaphores(&pending_semaphores);
                 return ret;
             }
         }
@@ -507,7 +618,14 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
                                    requested_config,
                                    &reply_config,
                                    commit)) {
+        if (commit) {
+            nv_drm_cancel_pending_semaphores(&pending_semaphores);
+        }
         return -EINVAL;
+    }
+
+    if (commit) {
+        nv_drm_commit_pending_semaphores(&pending_semaphores);
     }
 
 #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY

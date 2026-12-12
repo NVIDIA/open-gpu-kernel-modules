@@ -242,6 +242,11 @@ static void ResetSemaphore(struct NvKmsKapiDevice *device,
     nvKmsResetSemaphore(index,
                         device->semaphore.pLinearAddress,
                         payload);
+    /*
+     * Order the semaphore payload store before caller lock release or
+     * subsequent pushbuffer publication on this CPU.
+     */
+    __sync_synchronize();
 }
 
 #define NVKMS_KAPI_SEMAPHORE_SURFACE_SIZE 0x1000
@@ -328,7 +333,11 @@ void nvKmsKapiCancelDisplaySemaphore(struct NvKmsKapiDevice *device,
                         &semParsed);
 
     if (semParsed.payload != NVKMS_KAPI_SEMAPHORE_VALUE_DONE) {
-        nvAssert(semParsed.payload == NVKMS_KAPI_SEMAPHORE_VALUE_NOT_READY);
+        /*
+         * A semaphore can legitimately reach READY before pre-submission
+         * cancellation if its fence signaled prior to rollback, and this
+         * callback must not sleep.
+         */
         ResetSemaphore(device, index, NVKMS_KAPI_SEMAPHORE_VALUE_DONE);
     }
 }
