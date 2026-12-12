@@ -789,6 +789,18 @@ rmReadAndParseDynamicPowerRegkey
     if ((chipId >= NV_PMC_BOOT_42_CHIP_ID_GA102) &&
         (rm_is_system_notebook()))
     {
+        // Surface Laptop Ultra can enter RTD3 between probe and the first
+        // open. That wake precedes MSI-X setup, even though RM subsequently
+        // rejects RTD3. Honor explicit overrides and future rail gating.
+        if (pNv->is_tegra_pci_igpu && !pNv->supports_tegra_igpu_rg &&
+            (pNv->pci_info.vendor_id == 0x10de) &&
+            (pNv->pci_info.device_id == 0x2e03) &&
+            (pNv->subsystem_vendor == 0x1414) && (pNv->subsystem_id == 0x0109))
+        {
+            *pOption = NV_REG_DYNAMIC_POWER_MANAGEMENT_NEVER;
+            return NV_OK;
+        }
+
         *pOption = NV_REG_DYNAMIC_POWER_MANAGEMENT_FINE;
         return NV_OK;
     }
