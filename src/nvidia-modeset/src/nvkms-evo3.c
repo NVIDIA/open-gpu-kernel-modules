@@ -6600,10 +6600,11 @@ fail:
     return FALSE;
 }
 
-static NvU32 GetAccelerators(
+static NvBool GetAccelerators(
     NVDevEvoPtr pDevEvo,
     NVEvoChannelPtr pChannel,
-    NvU32 sd)
+    NvU32 sd,
+    NvU32 *pAccelerators)
 {
     NVC370_CTRL_GET_ACCL_PARAMS params = { };
     NvU32 ret;
@@ -6621,10 +6622,11 @@ static NvU32 GetAccelerators(
     if (ret != NVOS_STATUS_SUCCESS) {
         nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
                          "Failed to retrieve accelerators");
-        return 0;
+        return FALSE;
     }
 
-    return params.accelerators;
+    *pAccelerators = params.accelerators;
+    return TRUE;
 }
 
 static NvBool SetAccelerators(
@@ -6658,12 +6660,12 @@ static NvBool SetAccelerators(
     return TRUE;
 }
 
-void nvEvoAccelerateChannelC3(NVDevEvoPtr pDevEvo,
-                                   NVEvoChannelPtr pChannel,
-                                   const NvU32 sd,
-                                   const NvBool trashPendingMethods,
-                                   const NvBool unblockMethodsInExecutation,
-                                   NvU32 *pOldAccelerators)
+NvBool nvEvoAccelerateChannelC3(NVDevEvoPtr pDevEvo,
+                                NVEvoChannelPtr pChannel,
+                                const NvU32 sd,
+                                const NvBool trashPendingMethods,
+                                const NvBool unblockMethodsInExecutation,
+                                NvU32 *pOldAccelerators)
 {
     NvU32 accelMask = 0x0;
 
@@ -6680,15 +6682,21 @@ void nvEvoAccelerateChannelC3(NVDevEvoPtr pDevEvo,
     }
 
     if (accelMask == 0x0) {
-        return;
+        return FALSE;
     }
 
-    *pOldAccelerators = GetAccelerators(pDevEvo, pChannel, sd);
+    if (!GetAccelerators(pDevEvo, pChannel, sd, pOldAccelerators)) {
+        nvAssert(!"Failed to retrieve accelerators");
+        return FALSE;
+    }
 
     /* Accelerate window channel. */
     if (!SetAccelerators(pDevEvo, pChannel, sd, accelMask, accelMask)) {
         nvAssert(!"Failed to set accelerators");
+        return FALSE;
     }
+
+    return TRUE;
 }
 
 void nvEvoResetChannelAcceleratorsC3(NVDevEvoPtr pDevEvo,
@@ -6743,7 +6751,7 @@ static NvBool PollForChannelIdle(
     do {
         if (!nvEvoIsChannelMethodPendingC3(pDevEvo, pChannel, 0,
                                          &isMethodPending)) {
-            break;
+            return FALSE;
         }
 
         if (!isMethodPending) {
@@ -6824,7 +6832,11 @@ static NvBool EvoForceIdleSatelliteChannelsWithAccel(
             NVEvoChannelPtr pChannel = pDevEvo->window[window];
 
             /* Save old window channel accelerators. */
-            NvU32 oldAccel = GetAccelerators(pDevEvo, pChannel, 0);
+            NvU32 oldAccel = 0;
+
+            if (!GetAccelerators(pDevEvo, pChannel, 0, &oldAccel)) {
+                goto done;
+            }
 
             pAcceleratorState->window[window].accelerators =
                 oldAccel;
@@ -6862,7 +6874,7 @@ static NvBool EvoForceIdleSatelliteChannelsWithAccel(
             /* Wait for the flips to complete. */
             if (!PollForChannelIdle(pDevEvo, pChannel)) {
                 nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
-                                 "Timed out while idling base channel");
+                                 "Failed to idle base channel");
                 goto done;
             }
         }
@@ -6888,6 +6900,7 @@ done:
                                  accelMask)) {
                 nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR,
                                  "Failed to restore accelerators");
+                ret = FALSE;
             }
         }
     }

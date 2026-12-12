@@ -837,7 +837,8 @@ static NvBool DisplaylessIsChannelMethodPending(
     NvU32 sd,
     NvBool *result)
 {
-    return false;
+    *result = false;
+    return true;
 }
 
 static NvBool DisplaylessForceIdleSatelliteChannel(
@@ -854,7 +855,7 @@ static NvBool DisplaylessForceIdleSatelliteChannelIgnoreLock(
     return true;
 }
 
-static void DisplaylessAccelerateChannel(
+static NvBool DisplaylessAccelerateChannel(
     NVDevEvoPtr pDevEvo,
     NVEvoChannelPtr pChannel,
     const NvU32 sd,
@@ -862,6 +863,7 @@ static void DisplaylessAccelerateChannel(
     const NvBool unblockMethodsInExecutation,
     NvU32 *pOldAccelerators)
 {
+    return false;
 }
 
 static void DisplaylessResetChannelAccelerators(

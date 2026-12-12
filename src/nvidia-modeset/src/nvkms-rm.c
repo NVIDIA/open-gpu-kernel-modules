@@ -3603,6 +3603,51 @@ NvBool nvRMSyncEvoChannel(
 
 
 /*
+ * Poll the head's main-layer channel until no methods are pending or the
+ * caller-owned *pStartTime cursor exceeds 2 seconds (lazily initialized by
+ * nvExceedsTimeoutUSec() on the first busy check, and scaled on emulation).
+ * Initializes *pTimedOut to FALSE on entry; returns TRUE with *pTimedOut ==
+ * FALSE when idle or unallocated (pMainLayerChannel == NULL), TRUE with
+ * *pTimedOut == TRUE when still busy at timeout, and FALSE on an RM query
+ * error.
+ */
+NvBool nvRMWaitForBaseChannelIdle(NVDevEvoPtr pDevEvo, NvU32 head,
+                                  NvU64 *pStartTime, NvBool *pTimedOut)
+{
+    NVEvoChannelPtr pMainLayerChannel =
+        pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
+    const NvU32 timeout = 2000000; // 2 seconds
+    NvBool isMethodPending = TRUE;
+
+    *pTimedOut = FALSE;
+
+    if (pMainLayerChannel == NULL) {
+        return TRUE;
+    }
+
+    do {
+        if (!pDevEvo->hal->IsChannelMethodPending(pDevEvo,
+                                                  pMainLayerChannel,
+                                                  0,
+                                                  &isMethodPending)) {
+            return FALSE;
+        }
+
+        if (!isMethodPending) {
+            return TRUE;
+        }
+
+        if (nvExceedsTimeoutUSec(pDevEvo, pStartTime, timeout)) {
+            *pTimedOut = TRUE;
+            return TRUE;
+        }
+
+        nvkms_yield();
+
+    } while (TRUE);
+}
+
+/*
  * Wait for the requested base channel to be idle (no methods pending), and
  * call STOP_BASE if the wait times out.
  *
@@ -3612,38 +3657,19 @@ NvBool nvRMSyncEvoChannel(
 NvBool nvRMIdleBaseChannel(NVDevEvoPtr pDevEvo, NvU32 head,
                            NvBool *stoppedBase)
 {
-    NVEvoChannelPtr pMainLayerChannel =
-        pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
     NvU64 startTime = 0;
     NvBool idleTimedOut = FALSE;
-    const NvU32 timeout = 2000000; // 2 seconds
-    NvBool isMethodPending = TRUE;
     NvBool ret = TRUE;
 
     *stoppedBase = FALSE;
 
-    do {
-        if (!pDevEvo->hal->IsChannelMethodPending(pDevEvo,
-                                                  pMainLayerChannel,
-                                                  0,
-                                                  &isMethodPending)) {
-            break;
-        }
-
-        if (!isMethodPending) {
-            break;
-        }
-
-        if (nvExceedsTimeoutUSec(pDevEvo, &startTime, timeout)) {
-            idleTimedOut = TRUE;
-            break;
-        }
-
-        nvkms_yield();
-
-    } while (TRUE);
+    if (!nvRMWaitForBaseChannelIdle(pDevEvo, head, &startTime, &idleTimedOut)) {
+        return FALSE;
+    }
 
     if (idleTimedOut) {
+        NVEvoChannelPtr pMainLayerChannel =
+            pDevEvo->head[head].layer[NVKMS_MAIN_LAYER];
         NVEvoIdleChannelState idleChannelState = {
             .channelMask = pMainLayerChannel->channelMask,
         };
