@@ -5036,7 +5036,12 @@ void nvSetupOutputLUT5(NVDevEvoPtr pDevEvo,
 {
     /* Set the ctxdma for the output LUT */
 
-    if (bypassComposition || pHeadState->postcompColorPassthrough) {
+    /*
+     * There is no default LUT when nvAllocLutSurfacesEvo() failed; the
+     * device is then torn down, and blanking its heads still lands here.
+     */
+    if (bypassComposition || pHeadState->postcompColorPassthrough ||
+        (!enableOutputLut && pDevEvo->lut.defaultLut == NULL)) {
         *pSurfaceDesc = NULL;
 
         /* if we're not enabling the OLUT, OCSC0 also needs to be disabled */
