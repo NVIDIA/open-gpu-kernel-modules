@@ -140,6 +140,39 @@ nv_drm_connector_translate_output_bpc(enum nv_drm_connector_output_bpc bpc,
 }
 #endif /* NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT */
 
+#if defined(NV_DRM_CONNECTOR_ATTACH_HDR_OUTPUT_METADATA_PROPERTY_PRESENT) && \
+    defined(NV_DRM_CONNECTOR_ATTACH_MAX_BPC_PROPERTY_PRESENT)
+#define NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED
+#endif
+
+#if defined(NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED)
+/*
+ * Map the DRM "max bpc" property to the NVKMS bpc upper bound. NVKMS only
+ * drives 6, 8, 10 and 12 bpc, so round intermediate values down.
+ */
+static NvU32 nv_drm_connector_translate_max_bpc(unsigned int max_bpc)
+{
+    if (max_bpc >= 12) {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+    } else if (max_bpc >= 10) {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+    } else if (max_bpc >= 8) {
+        return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+    }
+    return NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+}
+
+/* New connector states start without a limit, like before "max bpc". */
+static void
+nv_drm_connector_state_reset_max_bpc(struct drm_connector *connector,
+                                     struct drm_connector_state *state)
+{
+    if (connector->max_bpc_property) {
+        state->max_requested_bpc = connector->max_bpc;
+    }
+}
+#endif /* NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED */
+
 static void nv_drm_connector_destroy(struct drm_connector *connector)
 {
     struct nv_drm_connector *nv_connector = to_nv_connector(connector);
@@ -347,6 +380,9 @@ nv_drm_connector_atomic_create_state(struct drm_connector *connector)
 #else
     __drm_atomic_helper_connector_state_reset(&nv_connector_state->base, connector);
 #endif
+#if defined(NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED)
+    nv_drm_connector_state_reset_max_bpc(connector, &nv_connector_state->base);
+#endif
 
     return &nv_connector_state->base;
 }
@@ -366,6 +402,9 @@ static void nv_drm_connector_reset(struct drm_connector *connector)
     }
 
     __drm_atomic_helper_connector_reset(connector, &nv_connector_state->base);
+#if defined(NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED)
+    nv_drm_connector_state_reset_max_bpc(connector, &nv_connector_state->base);
+#endif
 }
 #endif
 
@@ -746,6 +785,30 @@ __nv_drm_connector_atomic_check(struct drm_connector *connector,
         return ret;
     }
     req_config->modeSetConfig.colorBpc = nvkms_bpc;
+    req_config->modeSetConfig.maxColorBpc =
+        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+
+#if defined(NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED)
+    /* Handle "max bpc" changes; an exact output bpc must respect it. */
+    if (connector->max_bpc_property) {
+        NvU32 nvkms_max_bpc = nv_drm_connector_translate_max_bpc(
+            new_connector_state->max_requested_bpc);
+
+        if ((nvkms_bpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) &&
+            (nvkms_bpc > nvkms_max_bpc)) {
+            NV_DRM_DEV_DEBUG_DRIVER(
+                nv_dev,
+                "Output bpc %u exceeds max bpc %u",
+                nvkms_bpc, new_connector_state->max_requested_bpc);
+            return -EINVAL;
+        }
+
+        req_config->flags.colorBpcChanged |=
+            (old_connector_state->max_requested_bpc !=
+             new_connector_state->max_requested_bpc);
+        req_config->modeSetConfig.maxColorBpc = nvkms_max_bpc;
+    }
+#endif
 
     /* Handle HDMI VSIF metadata changes */
     req_config->flags.hdmiVsifMetadataChanged =
@@ -1003,6 +1066,16 @@ nv_drm_connector_new(struct drm_device *dev,
                                    nv_dev->nv_connector_dithering_mode_property,
                                    NV_DRM_DITHERING_MODE_AUTO);
     }
+
+#if defined(NV_DRM_CONNECTOR_MAX_BPC_SUPPORTED)
+    /*
+     * Attach the standard "max bpc" property to digital connectors so
+     * compositors can limit (or allow) deep color output.
+     */
+    if (nv_connector->type != NVKMS_CONNECTOR_TYPE_VGA) {
+        drm_connector_attach_max_bpc_property(&nv_connector->base, 6, 12);
+    }
+#endif
 
     /* Attach color format and output bpc properties for HDMI connectors */
     if (nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI) {

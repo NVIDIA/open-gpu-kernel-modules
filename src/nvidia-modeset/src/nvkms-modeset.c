@@ -302,6 +302,8 @@ GetColorFormatAndColorRange(
     enum NvKmsOutputColorimetry colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
     enum NvKmsDpyAttributeColorRangeValue requestedColorRange;
     enum NvKmsDpyAttributeColorBpcValue requestedColorBpc;
+    enum NvKmsDpyAttributeColorBpcValue maxColorBpc =
+        NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
     enum NvKmsDpyAttributeRequestedColorFormatValue requestedColorFormat;
     NVDpyEvoRec *pOneArbitraryDpyEvo =
         nvGetOneArbitraryDpyEvo(pRequestHead->dpyIdList, pDispEvo);
@@ -339,6 +341,18 @@ GetColorFormatAndColorRange(
         requestedColorBpc = pRequestHead->colorBpc;
     } else {
         requestedColorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+
+        /* An unspecified colorBpc carries an optional upper bound. */
+        switch (pRequestHead->colorBpc) {
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10:
+        case NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12:
+            maxColorBpc = pRequestHead->colorBpc;
+            break;
+        default:
+            break;
+        }
     }
 
     /*
@@ -372,6 +386,7 @@ GetColorFormatAndColorRange(
                                                     colorimetry,
                                                     requestedColorFormat,
                                                     requestedColorBpc,
+                                                    maxColorBpc,
                                                     requestedColorRange,
                                                     &pDpyColor->format,
                                                     &pDpyColor->bpc,
