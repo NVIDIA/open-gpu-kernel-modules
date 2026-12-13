@@ -330,6 +330,14 @@ namespace DisplayPort
         virtual bool getI2cData(unsigned offset, NvU8 * buffer, unsigned sizeRequested, unsigned * sizeCompleted, bool bForceMot = false) = 0;
         virtual bool setI2cData(unsigned offset, NvU8 * buffer, unsigned sizeRequested, unsigned * sizeCompleted, bool bForceMot = false) = 0;
 
+        // MST remote I2C: start and poll under the NVKMS lock, wait outside it.
+        virtual bool startMstI2cTransfer(NvU64 id, unsigned writeAddress,
+                                        NvU8 *writeData, unsigned writeSize,
+                                        unsigned readAddress, unsigned readSize) = 0;
+        virtual bool pollMstI2cTransfer(NvU64 id, NvU8 *readData,
+                                       unsigned readSize, bool *complete) = 0;
+        virtual void cancelMstI2cTransfer(NvU64 id) = 0;
+
         //
         // Calls VRR enablement implementation in dp_vrr.cpp.
         // The enablement steps include interaction over DPAux in the vendor specific
