@@ -89,6 +89,9 @@ NvBool nvEvo1NvtToHdmiInfoFramePacketType(const NvU32 srcType, NvU8 *pDstType)
         case NVT_INFOFRAME_TYPE_VIDEO:
             hdmiPacketType = hdmi_pktType_AviInfoFrame;
             break;
+        case NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION:
+            hdmiPacketType = hdmi_pktType_SrcProdDescInfoFrame;
+            break;
         case NVT_INFOFRAME_TYPE_VENDOR_SPECIFIC:
             hdmiPacketType = hdmi_pktType_VendorSpecInfoFrame;
             break;
