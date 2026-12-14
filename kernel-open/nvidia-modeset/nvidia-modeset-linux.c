@@ -122,6 +122,27 @@ MODULE_PARM_DESC(force_frl_rate,
 static int force_frl_rate = 0;
 module_param_named(force_frl_rate, force_frl_rate, int, 0444);
 
+MODULE_PARM_DESC(frl_recovery_timeout_ms,
+                  "Recover HDMI FRL sinks that are slow to wake or that lose "
+                  "their FRL link, for at most this many milliseconds per "
+                  "head and modeset (0 = disabled, the default; 10000 is a "
+                  "reasonable value). When non-zero: (1) a failed FRL link "
+                  "training on a sink that has trained successfully before is "
+                  "retried every 250 ms until it succeeds or this much time "
+                  "has passed since training started (how long a sink needs "
+                  "after a wake varies, and retrying stops at the first "
+                  "success, so a generous value costs nothing when the sink "
+                  "is ready sooner); (2) if a fresh FRL link assessment fails "
+                  "and the EDID is unchanged, the last successfully assessed "
+                  "FRL caps are kept in the connector mode list instead of "
+                  "dropping FRL-only modes; (3) a sink that lost its FRL link "
+                  "while its head is active is retrained with a forced "
+                  "modeset. A sink that has never trained keeps the stock "
+                  "attempts. The retries are done while the display lock is "
+                  "held.");
+static unsigned int frl_recovery_timeout_ms = 0;
+module_param_named(frl_recovery_timeout_ms, frl_recovery_timeout_ms, uint, 0444);
+
 MODULE_PARM_DESC(conceal_vrr_caps,
                  "Conceal all display VRR capabilities");
 static bool conceal_vrr_caps = false;
@@ -221,6 +242,11 @@ enum NvKmsFrlRateForce nvkms_force_frl_rate(void)
     }
 
     return NVKMS_FRL_RATE_FORCE_NONE;
+}
+
+NvU32 nvkms_frl_recovery_timeout_ms(void)
+{
+    return frl_recovery_timeout_ms;
 }
 
 NvBool nvkms_conceal_vrr_caps(void)
