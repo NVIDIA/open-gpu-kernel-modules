@@ -1538,6 +1538,7 @@ static int nv_drm_grant_sub_ownership(struct drm_device *dev,
 
     if (nv_dev->subOwnershipGranted ||
         !nvKms->grantSubOwnership(params->fd, nv_dev->pDevice)) {
+        ret = -EINVAL;
         goto done;
     }
 
@@ -1564,7 +1565,7 @@ done:
 #else
     mutex_unlock(&dev->mode_config.mutex);
 #endif
-    return 0;
+    return ret;
 }
 
 static int nv_drm_grant_permission_ioctl(struct drm_device *dev, void *data,
