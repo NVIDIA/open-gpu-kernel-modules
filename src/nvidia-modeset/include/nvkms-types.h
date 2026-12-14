@@ -1844,6 +1844,7 @@ typedef struct {
     NvEvoInfoFrameTransmitControl videoInfoframeTransmitCtrl;
     NvEvoInfoFrameTransmitControl vendorSpecificInfoframeTransmitCtrl;
     NvEvoInfoFrameTransmitControl hdrStaticMetadataTransmitCtrl;
+    NvEvoInfoFrameTransmitControl spdInfoframeTransmitCtrl;
 } NvEvoInfoframeFlipState;
 
 typedef struct _NVDispHeadInfoFrameStateEvoRec {

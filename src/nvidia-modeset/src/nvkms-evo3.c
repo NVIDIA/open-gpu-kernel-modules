@@ -7546,6 +7546,9 @@ static NvBool NvtToHdmiLibGenericInfoFramePktType(const NvU32 srcType,
         case NVT_INFOFRAME_TYPE_DYNAMIC_RANGE_MASTERING:
             hdmiLibType = NVHDMIPKT_TYPE_SHARED_GENERIC5;
             break;
+        case NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION:
+            hdmiLibType = NVHDMIPKT_TYPE_SHARED_GENERIC7;
+            break;
     }
 
     *pDstType = hdmiLibType;

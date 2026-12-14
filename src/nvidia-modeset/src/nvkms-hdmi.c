@@ -824,6 +824,45 @@ SendHDRInfoFrame(const NVDpyEvoRec *pDpyEvo, const NvU32 head,
 }
 
 
+static void
+SendSpdInfoFrame(const NVDispEvoRec *pDispEvo,
+                 const NvU32 head,
+                 NvEvoInfoFrameTransmitControl *currentTransmitCtrl,
+                 NvEvoInfoFrameTransmitControl *newTransmitCtrl)
+{
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVT_SPD_INFOFRAME spdInfoFrame = { 0 };
+
+    if (!pDevEvo->caps.supportsGenericSharedInfoFrames) {
+        return;
+    }
+
+    spdInfoFrame.Header.type = NVT_INFOFRAME_TYPE_SOURCE_PRODUCT_DESCRIPTION;
+    spdInfoFrame.Header.version = NVT_VIDEO_INFOFRAME_VERSION_1;
+    spdInfoFrame.Header.length = sizeof(spdInfoFrame.Data);
+
+    nvkms_memcpy(spdInfoFrame.Data.vendorBytes, "NVIDIA", 6);
+    nvkms_memcpy(spdInfoFrame.Data.productBytes, "NVIDIA GPU", 10);
+    /* CTA-861 Source Information 0x09: PC general. */
+    spdInfoFrame.Data.sourceInformation = 0x09;
+
+    UpdateInfoFrameFlipStatePre(currentTransmitCtrl,
+                                newTransmitCtrl,
+                                NV_EVO_INFOFRAME_TRANSMIT_FREQUENCY_EVERY_FRAME,
+                                NV_TRUE);
+
+    pDevEvo->hal->SendHdmiInfoFrame(
+        pDispEvo,
+        head,
+        currentTransmitCtrl,
+        &spdInfoFrame.Header,
+        (/* header length */ sizeof(spdInfoFrame.Header) +
+         /* payload length */ spdInfoFrame.Header.length),
+        TRUE /* needChecksum */);
+
+    UpdateInfoFrameFlipStatePost(currentTransmitCtrl);
+}
+
 /*
  * Send video and 3D InfoFrames for HDMI.
  */
@@ -874,6 +913,11 @@ void nvUpdateHdmiInfoFrames(const NVDispEvoRec *pDispEvo,
                      head,
                      pInfoFrameState,
                      &flipState->hdrStaticMetadataTransmitCtrl,
+                     newTransmitCtrl);
+
+    SendSpdInfoFrame(pDispEvo,
+                     head,
+                     &flipState->spdInfoframeTransmitCtrl,
                      newTransmitCtrl);
 }
 
