@@ -6503,7 +6503,7 @@ NV_STATUS gpuGetCeFaultMethodBufferSize_KERNEL(OBJGPU *pGpu, NvU32 *size)
     if (status == NV_OK)
         *size = sz;
 
-    return NV_OK;
+    return status;
 }
 
 void gpuServiceInterruptsAllGpus_IMPL
