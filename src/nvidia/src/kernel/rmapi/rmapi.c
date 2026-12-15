@@ -516,6 +516,8 @@ _rmapiLockAlloc(void)
 
     NvU32 val = 0;
 
+    portMemSet(&g_RmApiLock, 0, sizeof(g_RmApiLock));
+
     if ((osReadRegistryDword(NULL,
                             NV_REG_STR_RM_LOCKING_LOW_PRIORITY_AGING,
                             &val) == NV_OK))
@@ -530,7 +532,6 @@ _rmapiLockAlloc(void)
         g_resServ.bUnlockedParamCopy = (val != 0);
     }
 
-    portMemSet(&g_RmApiLock, 0, sizeof(g_RmApiLock));
     g_RmApiLock.threadId = ~((NvU64)(0));
     g_RmApiLock.pLock = portSyncRwLockCreate(portMemAllocatorGetGlobalNonPaged());
     if (g_RmApiLock.pLock == NULL)
