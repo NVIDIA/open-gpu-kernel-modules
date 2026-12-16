@@ -8,6 +8,13 @@ PAHOLE=${ORIG_PAHOLE:-pahole}
 # Use DRY_RUN=echo to print the command instead of executing it, for debugging.
 DRY_RUN=${DRY_RUN:-}
 
+# Match scripts/pahole-version.sh when pahole is missing.
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ] && [ -z "$DRY_RUN" ] &&
+   ! command -v "$PAHOLE" >/dev/null 2>&1; then
+    echo 0
+    exit 127
+fi
+
 btf_encode=0
 lang_exclude=
 
