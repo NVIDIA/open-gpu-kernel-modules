@@ -32,6 +32,10 @@
 #include <linux/sched.h>
 #include <linux/device.h>
 
+#if defined(NV_BSD)
+#include <linux/ktime.h>
+#endif
+
 #if defined(NVCPU_AARCH64)
 #include <asm/page.h>
 #endif
@@ -220,11 +224,13 @@ unsigned long nv_drm_timer_now(void)
     return jiffies;
 }
 
-/* Return milliseconds since boot. Linux jiffies starts at INITIAL_JIFFIES
- * (not 0); FreeBSD doesn't define it and starts at 0. */
+/* Return milliseconds since boot for the page flip timestamp. */
 NvU64 nv_drm_get_time_since_boot_ms(void)
 {
-#ifdef INITIAL_JIFFIES
+#if defined(NV_BSD)
+    /* FreeBSD jiffies has a nonzero origin. Match the DRM fallback clock. */
+    return ktime_to_ms(ktime_get());
+#elif defined(INITIAL_JIFFIES)
     return (NvU64)(jiffies - INITIAL_JIFFIES) * 1000 / HZ;
 #else
     return (NvU64)jiffies * 1000 / HZ;
