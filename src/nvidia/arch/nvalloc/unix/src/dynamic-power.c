@@ -2521,6 +2521,20 @@ NV_STATUS RmGcxPowerManagement(
             }
             else
             {
+                //
+                // GCOFF_STATE_ENTERED is not set on failure, so a later exit
+                // request takes the GC6 exit path, which does not undo the
+                // partial standby entry (interrupts disabled, GPU marked as
+                // in D3cold/standby). Runtime PM does not call the exit path
+                // at all after a failed entry. Resume here to unwind it; this
+                // returns early if the standby entry never started.
+                //
+                if (RmPowerManagement(pGpu, NV_PM_ACTION_RESUME) != NV_OK)
+                {
+                    NV_PRINTF(LEVEL_ERROR,
+                              "Failed to resume after GCOFF entry failure\n");
+                }
+
                 /*
                  * Normally the NV_PM_ACTION_RESUME resume should free the
                  * the reserved memory while doing FB state load. But if the
