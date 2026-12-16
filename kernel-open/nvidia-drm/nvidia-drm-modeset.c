@@ -665,7 +665,7 @@ static void nv_drm_crtc_send_vblank_event(struct drm_crtc *crtc,
      * Vblank callback registration is deferred to a workqueue to avoid
      * deadlock calling NvKms with DRM locks held. If flip completion arrives
      * before the first vblank interrupt fires, vblank->time is stale.
-     * Use jiffies-based timestamp as fallback until vblank_intr_fired is set.
+     * Use the current time as a fallback until vblank_intr_fired is set.
      */
     if (nv_drm_vblank_module_param) {
         unsigned long flags;
