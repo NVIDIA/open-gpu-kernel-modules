@@ -33,6 +33,7 @@
 #include <drm/drm_drv.h>
 
 #include "nvidia-drm-gem-dma-buf.h"
+#include "nvidia-drm-helper.h"
 #include "nv_drm_common_ioctl.h"
 
 #include "linux/dma-buf.h"
@@ -44,8 +45,18 @@ void __nv_drm_gem_dma_buf_free(struct nv_drm_gem_object *nv_gem)
     struct nv_drm_gem_dma_buf *nv_dma_buf = to_nv_dma_buf(nv_gem);
 
     if (nv_dma_buf->base.pMemory) {
-        /* Free NvKmsKapiMemory handle associated with this gem object */
-        nvKms->freeMemory(nv_dev->pDevice, nv_dma_buf->base.pMemory);
+        int idx;
+
+        if (nv_drm_dev_enter(nv_dev->dev, &idx)) {
+            struct NvKmsKapiDevice *pDevice = READ_ONCE(nv_dev->pDevice);
+
+            if (pDevice != NULL) {
+                /* Free NvKmsKapiMemory handle associated with this gem object */
+                nvKms->freeMemory(pDevice, nv_dma_buf->base.pMemory);
+            }
+
+            nv_drm_dev_exit(idx);
+        }
     }
 
     drm_prime_gem_destroy(&nv_gem->base, nv_dma_buf->sgt);

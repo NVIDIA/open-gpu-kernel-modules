@@ -5387,6 +5387,80 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_DRM_DRIVER_HAS_DATE" "" "types"
         ;;
 
+        drm_dev_enter)
+            #
+            # Determine if drm_dev_enter() and drm_dev_exit() are available.
+            #
+            # Added in v4.18 ("drm/drv: Add device unplug helpers
+            # drm_dev_enter/exit/unplug").
+            #
+            # Take the function addresses instead of calling them: conftest
+            # compiles with -Wno-implicit-function-declaration, so a direct
+            # call to an undeclared function would still compile and falsely
+            # report the functions as present.
+            #
+            CODE="
+            #if defined(NV_DRM_DRMP_H_PRESENT)
+            #include <drm/drmP.h>
+            #endif
+
+            #include <drm/drm_drv.h>
+
+            void conftest_drm_dev_enter(void) {
+                (void)drm_dev_enter;
+                (void)drm_dev_exit;
+            }"
+
+            compile_check_conftest "$CODE" "NV_DRM_DEV_ENTER_PRESENT" "" "generic"
+        ;;
+
+        drmm_add_action_or_reset)
+            #
+            # Determine if drmm_add_action_or_reset() is available.
+            #
+            # Added by commit 96bf6c5aa35c ("drm: Add managed device resources")
+            # in v5.8.
+            #
+            # This is a function-like macro, so check that it is defined rather
+            # than calling it (an undeclared call would be accepted as an
+            # implicit function declaration).
+            #
+            CODE="
+            #include <drm/drm_managed.h>
+
+            #if !defined(drmm_add_action_or_reset)
+            #error drmm_add_action_or_reset is not defined
+            #endif
+            "
+
+            compile_check_conftest "$CODE" "NV_DRM_DRMM_ADD_ACTION_OR_RESET_PRESENT" "" "types"
+        ;;
+
+        drm_dev_fini)
+            #
+            # Determine if drm_dev_fini() is available.
+            #
+            # Removed in v5.8, when drm_dev_alloc() switched to
+            # drmm_add_final_kfree() and DRM core took over freeing
+            # struct drm_device.
+            #
+            # As with drm_dev_enter(), check for the declaration by taking the
+            # address instead of relying on an implicit function declaration.
+            #
+            CODE="
+            #if defined(NV_DRM_DRMP_H_PRESENT)
+            #include <drm/drmP.h>
+            #endif
+
+            #include <drm/drm_drv.h>
+
+            void conftest_drm_dev_fini(void) {
+                (void)drm_dev_fini;
+            }"
+
+            compile_check_conftest "$CODE" "NV_DRM_DEV_FINI_PRESENT" "" "generic"
+        ;;
+
         drm_connector_helper_funcs_mode_valid_has_const_mode_arg)
             #
             # Determine if the 'mode' pointer argument is const in
