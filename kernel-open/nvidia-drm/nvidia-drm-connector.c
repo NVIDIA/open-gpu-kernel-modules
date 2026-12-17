@@ -229,7 +229,11 @@ nv_drm_connector_detect(struct drm_connector *connector, bool force)
 
 static struct drm_connector_funcs nv_connector_funcs = {
     .destroy                = nv_drm_connector_destroy,
+#if defined(NV_DRM_CONNECTOR_FUNCS_HAS_ATOMIC_CREATE_STATE)
+    .atomic_create_state    = drm_atomic_helper_connector_create_state,
+#else
     .reset                  = drm_atomic_helper_connector_reset,
+#endif
     .force                  = __nv_drm_connector_force,
     .detect                 = nv_drm_connector_detect,
     .fill_modes             = drm_helper_probe_single_connector_modes,
