@@ -579,6 +579,23 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_LIST_IS_FIRST_PRESENT" "" "functions"
         ;;
 
+        vma_is_hugetlb)
+            #
+            # Determine if the vma_is_hugetlb() function is present.
+            #
+            # Renamed from is_vm_hugetlb_page to vma_is_hugetlb by commit
+            # f4e6fe618ad6 ("mm: rename is_vm_hugetlb_page() to vma_is_hugetlb()") in
+            # v7.4 (2026-09-20).
+            #
+            CODE="
+            #include <linux/hugetlb.h>
+            void conftest_vma_is_hugetlb(void) {
+                vma_is_hugetlb();
+            }"
+
+            compile_check_conftest "$CODE" "NV_VMA_IS_HUGETLB_PRESENT" "" "functions"
+        ;;
+
         set_pages_uc)
             #
             # Determine if the set_pages_uc() function is present.
