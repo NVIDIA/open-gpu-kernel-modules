@@ -55,6 +55,12 @@
 #include <drm/drm_prime.h>
 #include <drm/drm_ioctl.h>
 
+#if defined(NV_DRM_DRMM_ADD_ACTION_OR_RESET_PRESENT)
+#include <drm/drm_managed.h>
+#elif defined(NV_LINUX)
+#include <linux/slab.h>
+#endif
+
 #if defined(NV_LINUX_APERTURE_H_PRESENT)
 #include <linux/aperture.h>
 #endif
@@ -1093,7 +1099,7 @@ static void nv_drm_dev_unload(struct drm_device *dev)
     /* Unset NvKmsKapiDevice */
 
     pDevice = nv_dev->pDevice;
-    nv_dev->pDevice = NULL;
+    WRITE_ONCE(nv_dev->pDevice, NULL);
 
     mutex_unlock(&nv_dev->lock);
 
@@ -1189,6 +1195,16 @@ static
 void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
 {
     struct nv_drm_device *nv_dev = to_nv_device(dev);
+    int idx;
+
+    if (!nv_drm_dev_enter(dev, &idx)) {
+        return;
+    }
+
+    /* to_nv_device() is just dev->dev_private and may legitimately be NULL. */
+    if (nv_dev == NULL || READ_ONCE(nv_dev->pDevice) == NULL) {
+        goto done;
+    }
 
     nv_drm_revoke_modeset_permission(dev, file_priv, 0);
     nv_drm_revoke_sub_ownership(dev);
@@ -1228,6 +1244,9 @@ void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
             "nv_drm_reset_input_colorspace failed with error code: %d !", err);
         }
     }
+
+done:
+    nv_drm_dev_exit(idx);
 }
 
 static int nv_drm_get_dev_info_ioctl(struct drm_device *dev,
@@ -1738,11 +1757,20 @@ static int nv_drm_revoke_permission_ioctl(struct drm_device *dev, void *data,
 
 static void nv_drm_postclose(struct drm_device *dev, struct drm_file *filep)
 {
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
+    int idx;
+
+    if (!nv_drm_dev_enter(dev, &idx)) {
+        return;
+    }
+
     /*
      * Some systems like android can reach here without initializing the
      * device, so check for that.
      */
-    if (dev->mode_config.num_crtc > 0 &&
+    if (nv_dev != NULL &&
+        READ_ONCE(nv_dev->pDevice) != NULL &&
+        dev->mode_config.num_crtc > 0 &&
         dev->mode_config.crtc_list.next != NULL &&
         dev->mode_config.crtc_list.prev != NULL &&
         dev->mode_config.num_connector > 0 &&
@@ -1750,6 +1778,8 @@ static void nv_drm_postclose(struct drm_device *dev, struct drm_file *filep)
         dev->mode_config.connector_list.prev != NULL) {
         nv_drm_revoke_modeset_permission(dev, filep, 0);
     }
+
+    nv_drm_dev_exit(idx);
 }
 
 static int nv_drm_open(struct drm_device *dev, struct drm_file *filep)
@@ -2049,6 +2079,40 @@ static const struct drm_ioctl_desc nv_drm_ioctls[] = {
                       DRM_UNLOCKED|DRM_MASTER),
 };
 
+#if defined(NV_DRM_DRMM_ADD_ACTION_OR_RESET_PRESENT)
+static void nv_drm_release_action(struct drm_device *dev, void *data)
+{
+    struct nv_drm_device *nv_dev = data;
+
+    dev->dev_private = NULL;
+    if (nv_dev != NULL) {
+        nv_drm_free(nv_dev);
+    }
+}
+#else
+static void nv_drm_release(struct drm_device *dev)
+{
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
+
+    dev->dev_private = NULL;
+    if (nv_dev != NULL) {
+        nv_drm_free(nv_dev);
+    }
+
+    /*
+     * The fallback path takes over drm_driver.release, which means DRM core
+     * no longer frees struct drm_device for us. drm_dev_fini() existed only
+     * up to Linux 5.7; it was removed in 5.8 when drm_dev_alloc() started
+     * registering drmm_add_final_kfree(). Guard it so this path cannot fail
+     * to build if the drmm conftest ever goes false on a newer kernel.
+     */
+#if defined(NV_LINUX) && defined(NV_DRM_DEV_FINI_PRESENT)
+    drm_dev_fini(dev);
+    kfree(dev);
+#endif
+}
+#endif
+
 static struct drm_driver nv_drm_driver = {
 
     .driver_features        =
@@ -2124,6 +2188,9 @@ static struct drm_driver nv_drm_driver = {
 
     .postclose              = nv_drm_postclose,
     .open                   = nv_drm_open,
+#if !defined(NV_DRM_DRMM_ADD_ACTION_OR_RESET_PRESENT)
+    .release                = nv_drm_release,
+#endif
 
     .fops                   = &nv_drm_fops,
 
@@ -2212,6 +2279,12 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
 
     dev->dev_private = nv_dev;
     nv_dev->dev = dev;
+
+#if defined(NV_DRM_DRMM_ADD_ACTION_OR_RESET_PRESENT)
+    if (drmm_add_action_or_reset(dev, nv_drm_release_action, nv_dev) != 0) {
+        goto failed_drm_load;
+    }
+#endif
 
     bus_is_pci =
 #if defined(NV_LINUX)
@@ -2313,6 +2386,7 @@ failed_drm_register:
 failed_drm_load:
 
     drm_dev_put(dev);
+    return;
 
 failed_drm_alloc:
 
@@ -2388,7 +2462,6 @@ static void nv_drm_dev_destroy(struct nv_drm_device *nv_dev)
 
     nv_drm_dev_unload(dev);
     drm_dev_put(dev);
-    nv_drm_free(nv_dev);
 }
 
 /*

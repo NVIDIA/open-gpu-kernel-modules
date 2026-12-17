@@ -64,7 +64,17 @@ static void nv_drm_framebuffer_destroy(struct drm_framebuffer *fb)
     /* Free NvKmsKapiSurface associated with this framebuffer object */
 
     if (nv_fb->pSurface != NULL) {
-        nvKms->destroySurface(nv_dev->pDevice, nv_fb->pSurface);
+        int idx;
+
+        if (nv_drm_dev_enter(nv_dev->dev, &idx)) {
+            struct NvKmsKapiDevice *pDevice = READ_ONCE(nv_dev->pDevice);
+
+            if (pDevice != NULL) {
+                nvKms->destroySurface(pDevice, nv_fb->pSurface);
+            }
+
+            nv_drm_dev_exit(idx);
+        }
     }
 
     __nv_drm_framebuffer_free(nv_fb);
