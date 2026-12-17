@@ -270,7 +270,9 @@ scrubberDestruct
     pmaUnregMemScrub(pPma);
     portSyncMutexAcquire(pScrubber->pScrubberMutex);
 
-    if (!API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+    if (!API_GPU_IN_RESET_SANITY_CHECK(pGpu) &&
+        API_GPU_ATTACHED_SANITY_CHECK(pGpu) &&
+        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
     {
         RMTIMEOUT     timeout;
         gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
@@ -874,6 +876,13 @@ _scrubWaitAndSave
 
     while (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            goto done;
+        }
+
         _serviceInterrupts(pScrubber);
 
         status = gpuCheckTimeout(pGpu, &timeout);
@@ -932,6 +941,13 @@ _waitForPayload
     // Loop will break out, when the semaphore is equal to payload, or times out
     while (_scrubCheckProgress(pScrubber) < idToWait)
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
+
         if (bGpuLockTaken)
         {
             _serviceInterrupts(pScrubber);
