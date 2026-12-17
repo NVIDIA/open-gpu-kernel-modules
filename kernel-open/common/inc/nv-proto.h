@@ -93,6 +93,11 @@ int           nv_linux_add_device_locked(nv_linux_state_t *);
 void          nv_linux_remove_device_locked(nv_linux_state_t *);
 NvBool        nv_acpi_power_resource_method_present(struct pci_dev *);
 
+void          nv_pm_init_dynamic(nvidia_stack_t *, struct pci_dev *);
+void          nv_pm_deinit_dynamic(nv_linux_state_t *);
+NV_STATUS     nv_pm_runtime_put(nv_linux_state_t *);
+NvBool        nv_pm_runtime_available(nv_linux_state_t *);
+
 int           nv_linux_init_open_q(nv_linux_state_t *);
 void          nv_linux_stop_open_q(nv_linux_state_t *);
 

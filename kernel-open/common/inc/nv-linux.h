@@ -1384,12 +1384,6 @@ typedef struct nv_linux_state_s {
         const char *device_name;
     } backlight;
 
-    /*
-     * file handle for pci sysfs config file (/sys/bus/pci/devices/.../config)
-     * which will be opened during device probe
-     */
-    struct file *sysfs_config_file;
-
     /* Per-GPU queue */
     struct os_work_queue queue;
 
