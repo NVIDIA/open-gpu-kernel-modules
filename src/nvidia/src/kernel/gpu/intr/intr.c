@@ -122,6 +122,11 @@ intrServiceStall_IMPL(OBJGPU *pGpu, Intr *pIntr)
 
     if (!RMCFG_FEATURE_PLATFORM_GSP)
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) || API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+        {
+            goto exit;
+        }
+
         //
         // If the GPU is off the BUS or surprise removed during servicing DPC for ISRs
         // we wont know about GPU state until after we start processing DPCs for every
@@ -558,7 +563,7 @@ intrServiceStallListDevice_IMPL
     bBCState = gpumgrGetBcEnabledStatus(pGpu);
     gpumgrSetBcEnabledStatus(pGpu, NV_FALSE);
 
-    if (gpuIsGpuFullPower(pGpu))
+    if (gpuIsGpuFullPower(pGpu) && API_GPU_ATTACHED_SANITY_CHECK(pGpu))
     {
         pIntr = GPU_GET_INTR(pGpu);
         intrServiceStallList_HAL(pGpu, pIntr, pEngines, NV_FALSE);
@@ -1625,6 +1630,12 @@ _intrServiceStallCommonCheckBegin
 
     if (!RMCFG_FEATURE_PLATFORM_GSP)
     {
+        // Don't service or touch MMIO if GPU is already known lost or in reset
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) || API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+        {
+            return NV_ERR_GPU_IS_LOST;
+        }
+
         //
         // If the GPU is off the BUS or surprise removed during servicing DPC for ISRs
         // we wont know about GPU state until after we start processing DPCs for every
@@ -1705,7 +1716,31 @@ intrServiceStallList_IMPL
     NvBool              bPending;
     CALL_CONTEXT       *pOldContext = NULL;
 
-    NV_ASSERT_OK_OR_ELSE(status, _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext), return);
+    status = _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext);
+
+    //
+    // NV_ERR_GPU_IS_LOST is an expected outcome once the GPU is gone, and the
+    // teardown paths retry interrupt servicing in a tight loop -- routing it
+    // through NV_ASSERT_OK_OR_ELSE() would turn the MMIO/log storm this
+    // series fixes into an assertion storm with a backtrace on every attempt.
+    // Return quietly for that one status, but keep the original assert for
+    // any other failure (e.g. resservSwapTlsCallContext() failing with
+    // NV_ERR_INVALID_STATE), which is a genuine programming error.
+    //
+    if (status == NV_ERR_GPU_IS_LOST)
+    {
+        return;
+    }
+    //
+    // Re-assert on the already-evaluated status so any other failure
+    // (e.g. resservSwapTlsCallContext() returning NV_ERR_INVALID_STATE)
+    // still trips the original assertion.
+    //
+    if (NV_UNLIKELY(status != NV_OK))
+    {
+        NV_ASSERT_OK_FAILED("_intrServiceStallCommonCheckBegin", status);
+        return;
+    }
 
     do
     {
@@ -1758,7 +1793,31 @@ intrServiceStallSingle_IMPL
     bitVectorClrAll(&engines);
     bitVectorSet(&engines, engIdx);
 
-    NV_ASSERT_OK_OR_ELSE(status, _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext), return);
+    status = _intrServiceStallCommonCheckBegin(pGpu, pIntr, &pOldContext);
+
+    //
+    // NV_ERR_GPU_IS_LOST is an expected outcome once the GPU is gone, and the
+    // teardown paths retry interrupt servicing in a tight loop -- routing it
+    // through NV_ASSERT_OK_OR_ELSE() would turn the MMIO/log storm this
+    // series fixes into an assertion storm with a backtrace on every attempt.
+    // Return quietly for that one status, but keep the original assert for
+    // any other failure (e.g. resservSwapTlsCallContext() failing with
+    // NV_ERR_INVALID_STATE), which is a genuine programming error.
+    //
+    if (status == NV_ERR_GPU_IS_LOST)
+    {
+        return;
+    }
+    //
+    // Re-assert on the already-evaluated status so any other failure
+    // (e.g. resservSwapTlsCallContext() returning NV_ERR_INVALID_STATE)
+    // still trips the original assertion.
+    //
+    if (NV_UNLIKELY(status != NV_OK))
+    {
+        NV_ASSERT_OK_FAILED("_intrServiceStallCommonCheckBegin", status);
+        return;
+    }
 
     do
     {

@@ -429,15 +429,41 @@ ceutilsDestruct_IMPL
     NvU64 lastSubmittedPayload = pCeUtils->lastSubmittedPayload;
 
     // flush out all the work
-    channelWaitForFinishPayload(pCeUtils->pChannel, lastSubmittedPayload);
+    NV_STATUS waitStatus = channelWaitForFinishPayload(pCeUtils->pChannel, lastSubmittedPayload);
+    NvBool bGpuLost = (waitStatus == NV_ERR_GPU_IS_LOST) ||
+                      !API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+                      pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST);
 
     // process all callbacks while CeUtils is fully functional
     _ceutilsProcessCompletionCallbacks(pCeUtils);
     portSyncSpinlockAcquire(pCeUtils->pCallbackLock);
-    NV_ASSERT(listCount(&pCeUtils->completionCallbacks) == 0);
+    if (bGpuLost)
+    {
+        //
+        // Drop the entries instead of invoking them: the callbacks read the
+        // channel semaphore (ceutilsUpdateProgress()) and may queue a work
+        // item, i.e. a dead MMIO read on a lost GPU. Callers are not leaked --
+        // sysmemscrubDestruct_IMPL() releases every remaining async scrub
+        // entry via _sysmemscrubProcessCompletedEntries(..., NV_U64_MAX)
+        // after objDelete(pCeUtils) returns.
+        //
+        CeUtilsCallback *pCallbackEntry;
+        while ((pCallbackEntry = listHead(&pCeUtils->completionCallbacks)) != NULL)
+        {
+            listRemove(&pCeUtils->completionCallbacks, pCallbackEntry);
+            portMemFree(pCallbackEntry);
+        }
+    }
+    else
+    {
+        NV_ASSERT(listCount(&pCeUtils->completionCallbacks) == 0);
+    }
     portSyncSpinlockRelease(pCeUtils->pCallbackLock);
     // make sure no new work was queued from callbacks
-    NV_ASSERT(pCeUtils->lastCompletedPayload == lastSubmittedPayload);
+    if (!bGpuLost)
+    {
+        NV_ASSERT(pCeUtils->lastCompletedPayload == lastSubmittedPayload);
+    }
 
     if ((pChannel->bClientUserd) && (pChannel->pControlGPFifo != NULL))
     {
