@@ -159,6 +159,11 @@ build_cflags() {
         MACH_CFLAGS="$MACH_CFLAGS -D__LINUX_ARM_ARCH__=7"
     fi
 
+    # Add this flag for including shared ARM64 and S390 headers
+    if [ "$ARCH" = "arm64" ]; then
+        MACH_CFLAGS="$MACH_CFLAGS -DARM64_S390_COMMON=1"
+    fi
+
     # Add the mach-default includes (only found on x86/older kernels)
     MACH_CFLAGS="$MACH_CFLAGS -I$SOURCE_HEADERS/asm-$KERNEL_ARCH/mach-default"
     MACH_CFLAGS="$MACH_CFLAGS -I$SOURCE_ARCH_HEADERS/asm/mach-default"
