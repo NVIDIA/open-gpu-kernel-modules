@@ -1542,8 +1542,13 @@ dmaFreeMapping_GM107
                                           pageSize);
             if (status != NV_OK)
             {
-                NV_PRINTF(LEVEL_ERROR, "error updating VA space.\n");
-                vaspaceFree(pVAS, vaLo);
+                //
+                // Do NOT call vaspaceFree(pVAS, vaLo) here: vaLo belongs to a
+                // client-owned VirtualMemory VA block that may contain other
+                // live mappings.  Return the error and leave VA reclamation to
+                // the VirtualMemory owner.
+                //
+                NV_PRINTF(LEVEL_ERROR, "error updating VA space; keeping VA block.\n");
                 return status;
             }
         }
