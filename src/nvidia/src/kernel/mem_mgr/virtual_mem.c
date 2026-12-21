@@ -38,6 +38,7 @@
 #include "gpu/bus/p2p_api.h"
 #include "mem_mgr/gpu_vaspace.h"
 #include "kernel/rmapi/mapping_list.h"
+#include "rmapi/rmapi_specific.h"
 
 #include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
@@ -1777,6 +1778,196 @@ failed:
     }
 
     return status;
+}
+
+static NvBool
+_virtmemUsesHostManagedVas
+(
+    VirtualMemory *pVirtualMemory
+)
+{
+    Memory *pVmMemory = staticCast(pVirtualMemory, Memory);
+
+    return pVmMemory->bRpcAlloc &&
+           ((pVmMemory->pGpu == NULL) ||
+            !gpuIsSplitVasManagementServerClientRmEnabled(pVmMemory->pGpu));
+}
+
+static NvBool
+_virtmemMappingForbidsPartialUnmap
+(
+    VirtualMemory        *pVirtualMemory,
+    RsResource           *pMappableResource,
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo
+)
+{
+    OBJGPU            *pVmGpu;
+    MEMORY_DESCRIPTOR *pRootMemDesc;
+
+    if ((pDmaMappingInfo == NULL) || (pDmaMappingInfo->pMemDesc == NULL))
+        return NV_TRUE;
+
+    if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
+        return NV_TRUE;
+
+    if (RMCFG_CLASS_NV50_P2P && pDmaMappingInfo->bP2P)
+        return NV_TRUE;
+
+    pVmGpu = staticCast(pVirtualMemory, Memory)->pGpu;
+    if (pVmGpu != NULL)
+    {
+        if (pMappableResource != NULL)
+        {
+            Memory *pMemorySrc = dynamicCast(pMappableResource, Memory);
+            if ((pMemorySrc != NULL) && (pMemorySrc->pGpu != NULL) &&
+                gpumgrCheckIndirectPeer(pMemorySrc->pGpu, pVmGpu))
+            {
+                return NV_TRUE;
+            }
+        }
+
+        pRootMemDesc = memdescGetRootMemDesc(pDmaMappingInfo->pMemDesc, NULL);
+        if ((pRootMemDesc != NULL) && (pRootMemDesc->pGpu != NULL) &&
+            (pRootMemDesc->pGpu != pVmGpu) &&
+            (gpumgrCheckIndirectPeer(pRootMemDesc->pGpu, pVmGpu) ||
+             gpumgrCheckIndirectPeer(pVmGpu, pRootMemDesc->pGpu)))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+/*!
+ * @brief Normalize a full-VirtualMemory unmap whose start address was shifted
+ *        forward by a sub-big-page offset (< vaspaceBigPageSize), causing
+ *        [unmapDmaOffset, unmapDmaOffset + unmapSize) to overshoot the end of
+ *        the VirtualMemory allocation by the exact same delta.
+ */
+NvBool
+virtmemNormalizeShiftedFullUnmap
+(
+    RsResource *pMapperResource,
+    RsResource *pMappableResource,
+    NvHandle    hDevice,
+    NvU64      *pUnmapDmaOffset,
+    NvU64       unmapSize
+)
+{
+    VirtualMemory        *pVirtualMemory;
+    Memory               *pVmMemory;
+    RsClient             *pClient;
+    OBJVASPACE           *pVas = NULL;
+    OBJGVASPACE          *pGVas;
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo;
+    NV_ADDRESS_SPACE      addrSpace;
+    NvHandle              hLookupDevice = hDevice;
+    NvU64                 vaStart = 0ULL;
+    NvU64                 vaSize  = 0ULL;
+    NvU64                 reqLo;
+    NvU64                 reqEnd  = 0ULL;
+    NvU64                 bigPageSize;
+    NvU64                 shift;
+
+    if ((pMapperResource == NULL) || (pUnmapDmaOffset == NULL))
+        return NV_FALSE;
+
+    pVirtualMemory = dynamicCast(pMapperResource, VirtualMemory);
+    if ((pVirtualMemory == NULL) || !pVirtualMemory->bReserveVaOnAlloc ||
+        (RES_GET_REF(pVirtualMemory) == NULL))
+    {
+        return NV_FALSE;
+    }
+
+    pVmMemory = staticCast(pVirtualMemory, Memory);
+    if (pVmMemory->pMemDesc == NULL)
+        return NV_FALSE;
+
+    //
+    // On legacy/heavy vGPU without split VAS management, the host owns the
+    // real VASpace and receives unmap RPCs directly.
+    //
+    if (_virtmemUsesHostManagedVas(pVirtualMemory))
+        return NV_FALSE;
+
+    virtmemGetAddressAndSize(pVirtualMemory, &vaStart, &vaSize);
+    reqLo = *pUnmapDmaOffset;
+    if ((vaSize == 0ULL) || (unmapSize != vaSize) || (reqLo <= vaStart) ||
+        !portSafeAddU64(reqLo, unmapSize, &reqEnd))
+    {
+        return NV_FALSE;
+    }
+
+    pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, vaStart);
+    if ((pDmaMappingInfo == NULL) || (pDmaMappingInfo->pMemDesc == NULL) ||
+        (pDmaMappingInfo->DmaOffset != vaStart) ||
+        (pDmaMappingInfo->pMemDesc->Size != vaSize))
+    {
+        return NV_FALSE;
+    }
+
+    if (_virtmemMappingForbidsPartialUnmap(pVirtualMemory, pMappableResource, pDmaMappingInfo))
+        return NV_FALSE;
+
+    addrSpace = memdescGetAddressSpace(pDmaMappingInfo->pMemDesc);
+    if (!FLD_TEST_DRF(OS46, _FLAGS, _P2P_ENABLE, _NONE, pDmaMappingInfo->Flags) ||
+        ((addrSpace != ADDR_SYSMEM) && (addrSpace != ADDR_FBMEM)))
+    {
+        return NV_FALSE;
+    }
+
+    pClient = RES_GET_CLIENT(pVirtualMemory);
+    if (pClient == NULL)
+        return NV_FALSE;
+
+    if (hLookupDevice == NV01_NULL_OBJECT)
+    {
+        if ((pVmMemory->pDevice == NULL) || (RES_GET_REF(pVmMemory->pDevice) == NULL))
+            return NV_FALSE;
+        hLookupDevice = RES_GET_HANDLE(pVmMemory->pDevice);
+    }
+
+    if ((vaspaceGetByHandleOrDeviceDefault(pClient,
+                                           hLookupDevice,
+                                           pVirtualMemory->hVASpace,
+                                           &pVas) != NV_OK) ||
+        (pVas == NULL))
+    {
+        return NV_FALSE;
+    }
+
+    pGVas = dynamicCast(pVas, OBJGVASPACE);
+    if ((pGVas == NULL) ||
+        ((vaspaceGetFlags(pVas) & (VASPACE_FLAGS_BAR | VASPACE_FLAGS_BAR_BAR1 |
+                                   VASPACE_FLAGS_BAR_BAR2 | VASPACE_FLAGS_BAR_IFB |
+                                   VASPACE_FLAGS_PERFMON | VASPACE_FLAGS_PMU |
+                                   VASPACE_FLAGS_SPARSIFIED | VASPACE_FLAGS_HDA |
+                                   VASPACE_FLAGS_FLA | VASPACE_FLAGS_HWPM |
+                                   VASPACE_FLAGS_ENABLE_FAULTING |
+                                   VASPACE_FLAGS_IS_EXTERNALLY_OWNED)) != 0U))
+    {
+        return NV_FALSE;
+    }
+
+    bigPageSize = gvaspaceGetBigPageSize(pGVas);
+    if ((bigPageSize <= RM_PAGE_SIZE) || !ONEBITSET(bigPageSize))
+        return NV_FALSE;
+
+    shift = reqLo - vaStart;
+    if ((shift >= bigPageSize) ||
+        !NV_IS_ALIGNED64(vaStart, bigPageSize) ||
+        !NV_IS_ALIGNED64(vaSize, bigPageSize))
+    {
+        return NV_FALSE;
+    }
+
+    NV_PRINTF(LEVEL_INFO,
+              "Normalized shifted full VirtualMemory unmap 0x%llx -> 0x%llx (size=0x%llx, shift=0x%llx, bigPageSize=0x%llx)\n",
+              reqLo, vaStart, vaSize, shift, bigPageSize);
+
+    *pUnmapDmaOffset = vaStart;
+    return NV_TRUE;
 }
 
 /*!

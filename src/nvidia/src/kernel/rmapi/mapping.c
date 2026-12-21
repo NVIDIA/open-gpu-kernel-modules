@@ -29,6 +29,7 @@
 #include "class/cl0000.h" // NV01_NULL_OBJECT
 
 #include "rmapi/rs_utils.h"
+#include "rmapi/rmapi_specific.h"
 
 #include "entry_points.h"
 #include "gpu_mgr/gpu_mgr.h"
@@ -255,6 +256,44 @@ serverInterUnmap_Prologue
     pPrivate->pGpu = pGpu;
 
     API_GPU_FULL_POWER_SANITY_CHECK(pGpu, NV_FALSE, NV_FALSE);
+
+    //
+    // Normalize full-VirtualMemory unmaps whose start address was shifted
+    // forward by a sub-big-page offset (< bigPageSize), overshooting the sole
+    // full-range mapping.  Quickly rejected for size == 0, multi-context or
+    // multi-mapping sparse allocations, full unmaps, and valid in-bounds
+    // partial unmaps.
+    //
+    if ((pParams->size != 0ULL) &&
+        !pPrivate->bSubdeviceHandleProvided &&
+        (pCallContext->pResourceRef != NULL) &&
+        (pCallContext->pResourceRef->pResource != NULL) &&
+        (mapCount(&pCallContext->pResourceRef->interMappingContextMap) == 1))
+    {
+        RsInterMappingMap *pInterMappings =
+            mapFind(&pCallContext->pResourceRef->interMappingContextMap,
+                    pDeviceRef->hResource);
+        if ((pInterMappings != NULL) && (mapCount(pInterMappings) == 1))
+        {
+            RsInterMapping *pOnlyMapping = mapFindGEQ(pInterMappings, 0ULL);
+            if ((pOnlyMapping != NULL) &&
+                (pOnlyMapping->pMemDesc == NULL) &&
+                (pParams->size == pOnlyMapping->size) &&
+                (pParams->dmaOffset > pOnlyMapping->dmaOffset))
+            {
+                NvU64 normalizedOffset = pParams->dmaOffset;
+                if (virtmemNormalizeShiftedFullUnmap(pCallContext->pResourceRef->pResource,
+                                                     (pOnlyMapping->pMappableRef != NULL) ? pOnlyMapping->pMappableRef->pResource : NULL,
+                                                     pPrivate->hBroadcastDevice,
+                                                     &normalizedOffset,
+                                                     pParams->size) &&
+                    (normalizedOffset == pOnlyMapping->dmaOffset))
+                {
+                    pParams->dmaOffset = normalizedOffset;
+                }
+            }
+        }
+    }
 
     return NV_OK;
 }
