@@ -60,4 +60,25 @@ NvBool rmapiRmControlCanBeRaisedIrql(NvU32 cmd);
  */
 NvBool rmapiRmControlCanBeBypassLock(NvU32 cmd);
 
+/**
+ * Normalize a full-VirtualMemory unmap whose start address was shifted forward
+ * by a sub-big-page offset (< vaspaceBigPageSize), causing
+ * [unmapDmaOffset, unmapDmaOffset + unmapSize) to overshoot the VirtualMemory
+ * allocation by the same delta.
+ *
+ * @param[in]    pMapperResource   Mapper resource (expected to be VirtualMemory)
+ * @param[in]    pMappableResource Mappable resource being unmapped (optional)
+ * @param[in]    hDevice           Broadcast device handle (or NV01_NULL_OBJECT)
+ * @param[inout] pUnmapDmaOffset   Start VA of the unmap request
+ * @param[in]    unmapSize         Size of the unmap request
+ *
+ * @return NV_TRUE if *pUnmapDmaOffset was normalized to the allocation base,
+ *         NV_FALSE otherwise.
+ */
+NvBool virtmemNormalizeShiftedFullUnmap(RsResource *pMapperResource,
+                                        RsResource *pMappableResource,
+                                        NvHandle hDevice,
+                                        NvU64 *pUnmapDmaOffset,
+                                        NvU64 unmapSize);
+
 #endif // _RMAPI_SPECIFIC_H
