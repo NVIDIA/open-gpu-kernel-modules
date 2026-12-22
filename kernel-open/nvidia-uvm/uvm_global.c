@@ -328,6 +328,9 @@ static NV_STATUS uvm_suspend(void)
         // guarantees that all user channels have been preempted before
         // uvm_suspend() is called, which implies that no user channels can be
         // stalled on faults when this point is reached.
+        //
+        // A GPU that fell off the bus has no fault buffer to flush;
+        // uvm_gpu_replayable_buffer_flush() returns right away for it.
         uvm_gpu_replayable_buffer_flush(gpu);
 
         // Stop access counter interrupt processing for the duration of this
@@ -394,8 +397,10 @@ static NV_STATUS uvm_resume(void)
         gpu = uvm_gpu_get(gpu_id);
 
         // Bring the fault buffer software state back in sync with the
-        // hardware state.
-        uvm_parent_gpu_fault_buffer_resume(gpu->parent);
+        // hardware state. There is nothing to read back from a GPU that is
+        // gone, and its BAR must not be touched.
+        if (!uvm_parent_gpu_is_lost(gpu->parent))
+            uvm_parent_gpu_fault_buffer_resume(gpu->parent);
 
         uvm_parent_gpu_set_isr_suspended(gpu->parent, false);
 

@@ -506,8 +506,9 @@ void uvm_parent_gpu_deinit_access_counters(uvm_parent_gpu_t *parent_gpu, NvU32 n
     }
 
     if (access_counters && access_counters->rm_info.accessCntrBufferHandle) {
-        NV_STATUS status = uvm_rm_locked_call(nvUvmInterfaceDestroyAccessCntrInfo(parent_gpu->rm_device,
-                                                                                  &access_counters->rm_info));
+        NV_STATUS status = uvm_rm_teardown_call(parent_gpu,
+                                                nvUvmInterfaceDestroyAccessCntrInfo(parent_gpu->rm_device,
+                                                                                    &access_counters->rm_info));
         uvm_access_counter_service_batch_context_t *batch_context = &access_counters->batch_service_context;
 
         UVM_ASSERT(status == NV_OK);
@@ -594,8 +595,8 @@ static void access_counters_yield_ownership(uvm_parent_gpu_t *parent_gpu, NvU32 
     if (status != NV_OK)
         UVM_ASSERT(status == uvm_global_get_status());
 
-    status = uvm_rm_locked_call(nvUvmInterfaceDisableAccessCntr(parent_gpu->rm_device,
-                                                                &access_counters->rm_info));
+    status = uvm_rm_teardown_call(parent_gpu,
+                                  nvUvmInterfaceDisableAccessCntr(parent_gpu->rm_device, &access_counters->rm_info));
     UVM_ASSERT(status == NV_OK);
 }
 
@@ -827,6 +828,11 @@ void uvm_parent_gpu_access_counter_buffer_flush(uvm_parent_gpu_t *parent_gpu)
     NvU32 notif_buf_index;
 
     UVM_ASSERT(parent_gpu->access_counters_supported);
+
+    // Nothing to flush on a GPU that fell off the bus, and the buffer's GET
+    // register must not be written.
+    if (uvm_parent_gpu_is_lost(parent_gpu))
+        return;
 
     for (notif_buf_index = 0; notif_buf_index < parent_gpu->rm_info.accessCntrBufferCount; notif_buf_index++) {
         uvm_access_counter_buffer_t *access_counters = parent_gpu_access_counter_buffer_get(parent_gpu,
@@ -2358,7 +2364,7 @@ void uvm_parent_gpu_access_counters_set_ignore(uvm_parent_gpu_t *parent_gpu, boo
 
             uvm_spin_unlock_irqrestore(&parent_gpu->isr.interrupts_lock);
 
-            if (!do_ignore)
+            if (!do_ignore && !uvm_parent_gpu_is_lost(parent_gpu))
                 access_counter_buffer_flush_locked(access_counters, UVM_GPU_BUFFER_FLUSH_MODE_CACHED_PUT);
         }
 

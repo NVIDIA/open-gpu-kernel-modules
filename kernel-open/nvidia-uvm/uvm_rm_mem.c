@@ -182,9 +182,10 @@ static void rm_mem_unmap_gpu_proxy(uvm_rm_mem_t *rm_mem, uvm_gpu_t *gpu)
     gpu_owner_va = uvm_rm_mem_get_gpu_uvm_va(rm_mem, gpu_owner);
 
 
-    uvm_rm_locked_call_void(nvUvmInterfacePagingChannelsUnmap(gpu_owner->rm_address_space,
-                                                              gpu_owner_va,
-                                                              uvm_gpu_device_handle(gpu)));
+    uvm_rm_teardown_call_void(gpu_owner->parent,
+                              nvUvmInterfacePagingChannelsUnmap(gpu_owner->rm_address_space,
+                                                                gpu_owner_va,
+                                                                uvm_gpu_device_handle(gpu)));
 
     rm_mem_clear_gpu_proxy_va(rm_mem, gpu);
 }
@@ -310,8 +311,9 @@ void uvm_rm_mem_unmap_cpu(uvm_rm_mem_t *rm_mem)
     if (!uvm_rm_mem_mapped_on_cpu(rm_mem))
         return;
 
-    uvm_rm_locked_call_void(nvUvmInterfaceMemoryCpuUnMap(rm_mem->gpu_owner->rm_address_space,
-                                                         uvm_rm_mem_get_cpu_va(rm_mem)));
+    uvm_rm_teardown_call_void(rm_mem->gpu_owner->parent,
+                              nvUvmInterfaceMemoryCpuUnMap(rm_mem->gpu_owner->rm_address_space,
+                                                           uvm_rm_mem_get_cpu_va(rm_mem)));
 
     rm_mem_clear_cpu_va(rm_mem);
 }
@@ -367,7 +369,7 @@ static void rm_mem_unmap_gpu(uvm_rm_mem_t *rm_mem, uvm_gpu_t *gpu)
     rm_mem_unmap_gpu_proxy(rm_mem, gpu);
 
     va = uvm_rm_mem_get_gpu_uvm_va(rm_mem, gpu);
-    uvm_rm_locked_call_void(nvUvmInterfaceMemoryFree(gpu->rm_address_space, va));
+    uvm_rm_teardown_call_void(gpu->parent, nvUvmInterfaceMemoryFree(gpu->rm_address_space, va));
     rm_mem_clear_gpu_va(rm_mem, gpu);
 }
 

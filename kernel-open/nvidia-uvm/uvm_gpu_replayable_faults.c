@@ -231,8 +231,9 @@ static void fault_buffer_deinit_replayable_faults(uvm_parent_gpu_t *parent_gpu)
     }
 
     if (parent_gpu->fault_buffer.rm_info.faultBufferHandle) {
-        // Re-enable prefetch faults in case we disabled them
-        if (!parent_gpu->fault_buffer.prefetch_faults_enabled)
+        // Re-enable prefetch faults in case we disabled them. This is a write
+        // to the BAR, which is gone for a lost GPU.
+        if (!parent_gpu->fault_buffer.prefetch_faults_enabled && !uvm_parent_gpu_is_lost(parent_gpu))
             parent_gpu->arch_hal->enable_prefetch_faults(parent_gpu);
     }
 
@@ -299,11 +300,12 @@ void uvm_parent_gpu_fault_buffer_deinit(uvm_parent_gpu_t *parent_gpu)
     fault_buffer_deinit_replayable_faults(parent_gpu);
 
     if (parent_gpu->fault_buffer.rm_info.faultBufferHandle) {
-        status = uvm_rm_locked_call(nvUvmInterfaceOwnPageFaultIntr(parent_gpu->rm_device, NV_FALSE));
+        status = uvm_rm_teardown_call(parent_gpu, nvUvmInterfaceOwnPageFaultIntr(parent_gpu->rm_device, NV_FALSE));
         UVM_ASSERT(status == NV_OK);
 
-        uvm_rm_locked_call_void(nvUvmInterfaceDestroyFaultInfo(parent_gpu->rm_device,
-                                                               &parent_gpu->fault_buffer.rm_info));
+        uvm_rm_teardown_call_void(parent_gpu,
+                                  nvUvmInterfaceDestroyFaultInfo(parent_gpu->rm_device,
+                                                                 &parent_gpu->fault_buffer.rm_info));
 
         parent_gpu->fault_buffer.rm_info.faultBufferHandle = 0;
     }
@@ -660,6 +662,13 @@ static NV_STATUS fault_buffer_flush_locked(uvm_parent_gpu_t *parent_gpu,
 NV_STATUS uvm_gpu_replayable_buffer_flush(uvm_gpu_t *gpu)
 {
     NV_STATUS status = NV_OK;
+
+    // The GPU fell off the bus: its fault buffer is gone together with it and
+    // reading PUT / writing GET would touch an unmapped BAR. This is reached
+    // from suspend and from mm / channel teardown, so it must not hang or
+    // crash.
+    if (uvm_parent_gpu_is_lost(gpu->parent))
+        return NV_ERR_GPU_IS_LOST;
 
     // Disables replayable fault interrupts and fault servicing
     uvm_parent_gpu_replayable_faults_isr_lock(gpu->parent);

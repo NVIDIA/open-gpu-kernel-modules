@@ -253,6 +253,13 @@ NV_STATUS __uvm_push_begin_acquire_with_info(uvm_channel_manager_t *manager,
     NV_STATUS status;
     uvm_channel_t *channel;
 
+    // A push ends with a doorbell write into the BAR (and may wait for the GPU
+    // to consume it), neither of which a lost GPU can do. Only the cached
+    // state is looked at to keep this hot path cheap; the cold teardown paths
+    // are what sets it.
+    if (uvm_parent_gpu_is_lost_cached(manager->gpu->parent))
+        return NV_ERR_GPU_IS_LOST;
+
     if (dst_gpu != NULL) {
         UVM_ASSERT(type == UVM_CHANNEL_TYPE_GPU_TO_GPU);
         UVM_ASSERT(dst_gpu != manager->gpu);
@@ -289,6 +296,9 @@ NV_STATUS __uvm_push_begin_acquire_on_channel_with_info(uvm_channel_t *channel,
 {
     va_list args;
     NV_STATUS status;
+
+    if (uvm_parent_gpu_is_lost_cached(uvm_channel_get_gpu(channel)->parent))
+        return NV_ERR_GPU_IS_LOST;
 
     status = wait_for_other_gpus_if_needed(tracker, uvm_channel_get_gpu(channel));
     if (status != NV_OK)

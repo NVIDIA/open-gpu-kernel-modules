@@ -647,10 +647,13 @@ static void gpu_info_print_common(uvm_gpu_t *gpu, struct seq_file *s)
                              gpu->parent->fault_buffer.replayable.cached_get);
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_cached_put           %u\n",
                              gpu->parent->fault_buffer.replayable.cached_put);
-        UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_get                  %u\n",
-                             gpu->parent->fault_buffer_hal->read_get(gpu->parent));
-        UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_put                  %u\n",
-                             gpu->parent->fault_buffer_hal->read_put(gpu->parent));
+        // get/put live in the BAR, which is gone for a GPU that fell off the bus
+        if (!uvm_parent_gpu_is_lost(gpu->parent)) {
+            UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_get                  %u\n",
+                                 gpu->parent->fault_buffer_hal->read_get(gpu->parent));
+            UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_put                  %u\n",
+                                 gpu->parent->fault_buffer_hal->read_put(gpu->parent));
+        }
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_fault_batch_size     %u\n",
                              gpu->parent->fault_buffer.max_batch_size);
         UVM_SEQ_OR_DBG_PRINT(s, "replayable_faults_replay_policy        %s\n",
@@ -1381,7 +1384,7 @@ static NV_STATUS configure_address_space(uvm_gpu_t *gpu)
 static void deconfigure_address_space(uvm_gpu_t *gpu)
 {
     if (gpu->rm_address_space_moved_to_page_tree)
-        uvm_rm_locked_call_void(nvUvmInterfaceUnsetPageDirectory(gpu->rm_address_space));
+        uvm_rm_teardown_call_void(gpu->parent, nvUvmInterfaceUnsetPageDirectory(gpu->rm_address_space));
 
     if (gpu->address_space_tree.root)
         uvm_page_tree_deinit(&gpu->address_space_tree);
@@ -1479,7 +1482,10 @@ static NV_STATUS init_parent_gpu(uvm_parent_gpu_t *parent_gpu,
 
     uvm_conf_computing_check_parent_gpu(parent_gpu);
 
-    parent_gpu->pci_dev = gpu_platform_info->pci_dev;
+    // The reference keeps struct pci_dev alive after pciehp removed the device:
+    // uvm_parent_gpu_is_lost() and the DMA helpers read it until
+    // deinit_parent_gpu(), which can be long after the GPU is gone.
+    parent_gpu->pci_dev = pci_dev_get(gpu_platform_info->pci_dev);
     parent_gpu->closest_cpu_numa_node = dev_to_node(&parent_gpu->pci_dev->dev);
     parent_gpu->dma_addressable_start = gpu_platform_info->dma_addressable_start;
     parent_gpu->dma_addressable_limit = gpu_platform_info->dma_addressable_limit;
@@ -1804,11 +1810,19 @@ static void remove_gpu_from_parent_gpu(uvm_gpu_t *gpu)
 
 static void deinit_parent_gpu(uvm_parent_gpu_t *parent_gpu)
 {
+    struct pci_dev *pci_dev;
+    bool lost;
+
     // All channels should have been removed before the retained count went to 0
     UVM_ASSERT(uvm_rb_tree_empty(&parent_gpu->instance_ptr_table));
     UVM_ASSERT(uvm_rb_tree_empty(&parent_gpu->tsg_table));
 
     deinit_parent_procfs_files(parent_gpu);
+
+    // Settle the lost state while pci_dev is still set: it is cleared below,
+    // and the sticky flag is the only thing left to decide on afterwards.
+    // uvm_parent_gpu_deinit_isr() and the RM device destroy depend on it.
+    lost = uvm_parent_gpu_is_lost(parent_gpu);
 
     // Return ownership to RM
     uvm_parent_gpu_deinit_isr(parent_gpu);
@@ -1822,6 +1836,7 @@ static void deinit_parent_gpu(uvm_parent_gpu_t *parent_gpu)
 
     // After calling nvUvmInterfaceUnregisterGpu() the reference to pci_dev may
     // not be valid any more so clear it ahead of time.
+    pci_dev = parent_gpu->pci_dev;
     parent_gpu->pci_dev = NULL;
 
     deinit_parent_procfs_dir(parent_gpu);
@@ -1829,8 +1844,13 @@ static void deinit_parent_gpu(uvm_parent_gpu_t *parent_gpu)
     if (parent_gpu->rm_info.isSimulated)
         --g_uvm_global.num_simulated_devices;
 
-    if (parent_gpu->rm_device != 0)
+    if (parent_gpu->rm_device != 0 && !lost)
         uvm_rm_locked_call_void(nvUvmInterfaceDeviceDestroy(parent_gpu->rm_device));
+
+    // Drop the reference taken in init_parent_gpu() only now: the RM calls
+    // above may still use the device. NULL if init_parent_gpu() failed early.
+    if (pci_dev)
+        pci_dev_put(pci_dev);
 
     uvm_parent_gpu_kref_put(parent_gpu);
 }
@@ -1873,13 +1893,13 @@ static void deinit_gpu(uvm_gpu_t *gpu)
     uvm_pmm_gpu_deinit(&gpu->pmm);
 
     if (gpu->rm_address_space != 0)
-        uvm_rm_locked_call_void(nvUvmInterfaceAddressSpaceDestroy(gpu->rm_address_space));
+        uvm_rm_teardown_call_void(gpu->parent, nvUvmInterfaceAddressSpaceDestroy(gpu->rm_address_space));
 
     deinit_procfs_dirs(gpu);
 
     if (gpu->parent->smc.enabled) {
         if (gpu->smc.rm_device != 0)
-            uvm_rm_locked_call_void(nvUvmInterfaceDeviceDestroy(gpu->smc.rm_device));
+            uvm_rm_teardown_call_void(gpu->parent, nvUvmInterfaceDeviceDestroy(gpu->smc.rm_device));
     }
 
     gpu->magic = 0;
@@ -1904,6 +1924,42 @@ static void uvm_parent_gpu_destroy(nv_kref_t *nv_kref)
     deinit_access_counters_serialize_clear_tracker(parent_gpu);
 
     uvm_kvfree(parent_gpu);
+}
+
+bool uvm_parent_gpu_is_lost(uvm_parent_gpu_t *parent_gpu)
+{
+    struct pci_dev *pci_dev;
+    u16 vendor;
+
+    if (READ_ONCE(parent_gpu->is_lost))
+        return true;
+
+    // pci_dev is valid between nvUvmInterfaceRegisterGpu() and
+    // nvUvmInterfaceUnregisterGpu(); after that nothing touches the GPU anyway.
+    pci_dev = READ_ONCE(parent_gpu->pci_dev);
+    if (!pci_dev)
+        return false;
+
+    // pci_channel_offline(): AER/DPC froze the device. The config read fails
+    // for a device pciehp has marked disconnected, and returns all ones when
+    // the link is down but the hotplug event has not been processed yet.
+    //
+    // A device in D3cold is powered off and its config space reads all ones
+    // as well, but it is not lost; pci_channel_offline() already covers a
+    // device that pciehp removed, so the read is skipped for D3cold. The flag
+    // is sticky, a false positive would disable the fault handling for good.
+    if (!pci_channel_offline(pci_dev)) {
+        if (pci_dev->current_state == PCI_D3cold)
+            return false;
+
+        if (pci_read_config_word(pci_dev, PCI_VENDOR_ID, &vendor) == PCIBIOS_SUCCESSFUL && vendor != 0xFFFF)
+            return false;
+    }
+
+    if (!xchg(&parent_gpu->is_lost, true))
+        UVM_ERR_PRINT("GPU %s fell off the bus, skipping MMIO access\n", uvm_parent_gpu_name(parent_gpu));
+
+    return true;
 }
 
 void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *parent_gpu)
@@ -2814,7 +2870,8 @@ static NV_STATUS parent_gpu_deinit_access_bits(uvm_parent_gpu_t *parent_gpu)
     NV_STATUS status = NV_OK;
 
     if (parent_gpu->vab_info.accessBitsBufferHandle) {
-        status =  uvm_rm_locked_call(nvUvmInterfaceAccessBitsBufFree(parent_gpu->rm_device, &parent_gpu->vab_info));
+        status = uvm_rm_teardown_call(parent_gpu,
+                                      nvUvmInterfaceAccessBitsBufFree(parent_gpu->rm_device, &parent_gpu->vab_info));
         parent_gpu->vab_info.accessBitsBufferHandle = 0;
     }
 
@@ -2844,6 +2901,10 @@ static void remove_gpu(uvm_gpu_t *gpu)
     parent_gpu->num_retained_gpus--;
 
     free_parent = (parent_gpu->num_retained_gpus == 0);
+
+    // Settle the lost state before anything is torn down, so that the paths
+    // which look only at the cached flag (push begin) already see it.
+    uvm_parent_gpu_is_lost(parent_gpu);
 
     if (free_parent && parent_gpu->access_bits_supported) {
         status = parent_gpu_deinit_access_bits(parent_gpu);

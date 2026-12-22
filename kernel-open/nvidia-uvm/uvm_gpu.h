@@ -1010,6 +1010,13 @@ struct uvm_parent_gpu_struct
     // nvUvmInterfaceUnregisterGpu()).
     struct pci_dev *pci_dev;
 
+    // Set (and never cleared) once the GPU is known to be gone from the bus
+    // (see uvm_parent_gpu_is_lost()). The BAR mappings used for MMIO must not
+    // be touched afterwards.
+    //
+    // Written with WRITE_ONCE, may be read without any lock.
+    bool is_lost;
+
     // On kernels with NUMA support, this entry contains the closest CPU NUMA
     // node to this GPU. Otherwise, the value will be -1.
     int closest_cpu_numa_node;
@@ -1644,6 +1651,54 @@ static NvU64 uvm_gpu_retained_count(uvm_gpu_t *gpu)
 // Decrease the refcount on the parent GPU object, and actually delete the
 // object if the refcount hits zero.
 void uvm_parent_gpu_kref_put(uvm_parent_gpu_t *parent_gpu);
+
+// Returns true if the GPU has fallen off the PCIe bus (surprise removal, link
+// down, AER channel offline, config space reads all ones). Any MMIO access to
+// such a GPU is a bug: the BAR may already be unmapped (page fault) or reads
+// return all ones.
+//
+// The result is sticky. Safe in any context (it only does a PCI config space
+// read). The first call after the GPU disappeared does the config read, later
+// ones are a plain load. Callers on cold paths (suspend, release) should use
+// this; the interrupt top half only looks at the cached state, see
+// uvm_parent_gpu_is_lost_cached().
+bool uvm_parent_gpu_is_lost(uvm_parent_gpu_t *parent_gpu);
+
+static bool uvm_parent_gpu_is_lost_cached(uvm_parent_gpu_t *parent_gpu)
+{
+    return READ_ONCE(parent_gpu->is_lost);
+}
+
+// RM calls that only release or tear down objects of a GPU (destroy, free,
+// unmap, stop, release). Once the GPU is lost, RM has already freed its side of
+// those objects together with the GPU (OBJGPU, devices, channels, PMA), and the
+// handles / pointers UVM still holds point to freed memory, so the call itself
+// would crash. Skipping the call is the only way to finish the teardown. What
+// RM keeps for the skipped objects (small tracking structures) is not reachable
+// from UVM and is bounded by the lifetime of the RM client.
+//
+// The _void variant skips the call; the other one evaluates to NV_OK in that
+// case, so callers that assert on the status of a release keep working.
+//
+// Not for calls that bring objects up or move data: those must fail, not
+// pretend success. nvUvmInterfaceUnregisterGpu() is not wrapped either: it
+// only drops the kernel client reference and its release for a removed GPU is
+// handled in nv.c (nv_consume_stale_ref()), and skipping it would keep that
+// stale reference forever.
+//
+// parent_gpu is evaluated once. The check is not atomic with the call: the GPU
+// can still disappear in between, which only RM itself can cover.
+#define uvm_rm_teardown_call_void(parent_gpu, call) ({  \
+        if (!uvm_parent_gpu_is_lost(parent_gpu))        \
+            uvm_rm_locked_call_void(call);              \
+    })
+
+#define uvm_rm_teardown_call(parent_gpu, call) ({       \
+        NV_STATUS _teardown_status = NV_OK;             \
+        if (!uvm_parent_gpu_is_lost(parent_gpu))        \
+            _teardown_status = uvm_rm_locked_call(call);\
+        _teardown_status;                               \
+    })
 
 // waiting for any unfinished trackers contained by the parent GPU.
 void uvm_parent_gpu_sync_trackers(uvm_parent_gpu_t *parent_gpu);

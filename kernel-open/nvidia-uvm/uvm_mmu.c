@@ -2590,18 +2590,22 @@ static void root_chunk_mapping_destroy(uvm_gpu_t *gpu, uvm_gpu_root_chunk_mappin
     page_size = range->page_size;
     size = page_size;
 
-    (void) page_tree_begin_acquire(tree, NULL, &push, "Removing linear mapping at [0x%llx, 0x%llx)", va, va + size);
+    // The push can be refused (a lost GPU, a fatal channel error). Then there is
+    // no push to write the PTEs with, and the mapping is left as it is; it
+    // goes away together with the page tree.
+    if (page_tree_begin_acquire(tree, NULL, &push, "Removing linear mapping at [0x%llx, 0x%llx)", va, va + size) ==
+        NV_OK) {
+        uvm_pte_batch_begin(&push, &pte_batch);
+        entry_addr = uvm_page_table_range_entry_address(tree, range, 0);
+        invalid_pte = 0;
+        entry_size = uvm_mmu_pte_size(tree, page_size);
+        uvm_pte_batch_clear_ptes(&pte_batch, entry_addr, invalid_pte, entry_size, range->entry_count);
+        uvm_pte_batch_end(&pte_batch);
 
-    uvm_pte_batch_begin(&push, &pte_batch);
-    entry_addr = uvm_page_table_range_entry_address(tree, range, 0);
-    invalid_pte = 0;
-    entry_size = uvm_mmu_pte_size(tree, page_size);
-    uvm_pte_batch_clear_ptes(&pte_batch, entry_addr, invalid_pte, entry_size, range->entry_count);
-    uvm_pte_batch_end(&pte_batch);
+        uvm_tlb_batch_single_invalidate(tree, &push, va, size, page_size, UVM_MEMBAR_SYS);
 
-    uvm_tlb_batch_single_invalidate(tree, &push, va, size, page_size, UVM_MEMBAR_SYS);
-
-    (void) page_tree_end_and_wait(tree, &push);
+        (void) page_tree_end_and_wait(tree, &push);
+    }
 
     uvm_page_tree_put_ptes(tree, range);
 

@@ -2096,7 +2096,10 @@ void free_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk, free_
     if (chunk->is_zero)
         flags |= UVM_PMA_FREE_IS_ZERO;
 
-    nvUvmInterfacePmaFreePages(pmm->pma, &chunk->address, 1, UVM_CHUNK_SIZE_MAX, flags);
+    // PMA belongs to the RM side of the GPU and is freed with it, so there is
+    // nothing to return the chunk to once the GPU is lost.
+    if (!uvm_parent_gpu_is_lost(gpu->parent))
+        nvUvmInterfacePmaFreePages(pmm->pma, &chunk->address, 1, UVM_CHUNK_SIZE_MAX, flags);
 
     uvm_up_read(&pmm->pma_lock);
 }
@@ -3145,6 +3148,44 @@ static void release_free_root_chunks(uvm_pmm_gpu_t *pmm)
     }
 }
 
+static void free_subchunks_of_lost_gpu(uvm_gpu_chunk_t *chunk)
+{
+    uvm_pmm_gpu_chunk_suballoc_t *suballoc = chunk->suballoc;
+    NvU32 num_sub, i;
+
+    list_del_init(&chunk->list);
+
+    if (chunk->state != UVM_PMM_GPU_CHUNK_STATE_IS_SPLIT)
+        return;
+
+    num_sub = num_subchunks(chunk);
+    for (i = 0; i < num_sub; i++) {
+        free_subchunks_of_lost_gpu(suballoc->subchunks[i]);
+        kmem_cache_free(CHUNK_CACHE, suballoc->subchunks[i]);
+    }
+
+    kmem_cache_free(chunk_split_cache[ilog2(num_sub)].cache, suballoc);
+    chunk->suballoc = NULL;
+}
+
+// Page tables and other chunks whose release needed a push are left allocated
+// on a lost GPU; PMA is gone with the GPU, so only the UVM side is freed.
+static void drop_root_chunks_of_lost_gpu(uvm_pmm_gpu_t *pmm)
+{
+    size_t i;
+
+    for (i = 0; i < pmm->root_chunks.count; ++i) {
+        uvm_gpu_root_chunk_t *root_chunk = &pmm->root_chunks.array[i];
+
+        if (root_chunk->chunk.state == UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED)
+            continue;
+
+        free_subchunks_of_lost_gpu(&root_chunk->chunk);
+        uvm_tracker_deinit(&root_chunk->tracker);
+        root_chunk->chunk.state = UVM_PMM_GPU_CHUNK_STATE_PMA_OWNED;
+    }
+}
+
 void uvm_pmm_gpu_deinit(uvm_pmm_gpu_t *pmm)
 {
     uvm_gpu_t *gpu;
@@ -3160,8 +3201,13 @@ void uvm_pmm_gpu_deinit(uvm_pmm_gpu_t *pmm)
     UVM_ASSERT(uvm_devmem_check_orphan_pages(pmm));
     release_free_root_chunks(pmm);
 
-    if (gpu->mem_info.size != 0 && gpu_supports_pma_eviction(gpu))
+    if (uvm_parent_gpu_is_lost(gpu->parent)) {
+        if (pmm->root_chunks.array)
+            drop_root_chunks_of_lost_gpu(pmm);
+    }
+    else if (gpu->mem_info.size != 0 && gpu_supports_pma_eviction(gpu)) {
         nvUvmInterfacePmaUnregisterEvictionCallbacks(pmm->pma);
+    }
 
     // TODO: Bug 1766184: Handle ECC/RC
     for (i = 0; i < ARRAY_SIZE(pmm->free_list); i++) {

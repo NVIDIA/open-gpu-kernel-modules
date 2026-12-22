@@ -2231,7 +2231,7 @@ static void csl_destroy(uvm_channel_t *channel)
 
     pool->conf_computing.key_rotation.csl_contexts[context_index] = NULL;
 
-    uvm_rm_locked_call_void(nvUvmInterfaceDeinitCslContext(&channel->csl.ctx));
+    uvm_rm_teardown_call_void(uvm_channel_get_gpu(channel)->parent, nvUvmInterfaceDeinitCslContext(&channel->csl.ctx));
     channel->csl.is_ctx_initialized = false;
 }
 
@@ -2313,10 +2313,14 @@ static void channel_destroy(uvm_channel_pool_t *pool, uvm_channel_t *channel)
             free_conf_computing_buffers(channel);
     }
 
-    if (uvm_channel_is_proxy(channel))
-        uvm_rm_locked_call_void(nvUvmInterfacePagingChannelDestroy(channel->proxy.handle));
-    else
-        uvm_rm_locked_call_void(nvUvmInterfaceChannelDestroy(channel->handle));
+    if (uvm_channel_is_proxy(channel)) {
+        uvm_rm_teardown_call_void(uvm_channel_get_gpu(channel)->parent,
+                                  nvUvmInterfacePagingChannelDestroy(channel->proxy.handle));
+    }
+    else {
+        uvm_rm_teardown_call_void(uvm_channel_get_gpu(channel)->parent,
+                                  nvUvmInterfaceChannelDestroy(channel->handle));
+    }
 
     uvm_gpu_tracking_semaphore_free(&channel->tracking_sem);
 
@@ -2660,7 +2664,7 @@ static void tsg_destroy(uvm_channel_pool_t *pool, uvmGpuTsgHandle tsg_handle)
 {
     UVM_ASSERT(pool->num_tsgs > 0);
 
-    uvm_rm_locked_call_void(nvUvmInterfaceTsgDestroy(tsg_handle));
+    uvm_rm_teardown_call_void(pool->manager->gpu->parent, nvUvmInterfaceTsgDestroy(tsg_handle));
     pool->num_tsgs--;
 }
 

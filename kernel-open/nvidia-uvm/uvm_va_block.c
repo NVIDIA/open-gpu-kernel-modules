@@ -9404,7 +9404,14 @@ void uvm_va_block_unregister_gpu_locked(uvm_va_block_t *va_block, uvm_gpu_t *gpu
     // we don't rely on any state of the block across the call.
     // TODO: Bug 4494289: Prevent setting the global error on allocation
     // failures.
-    status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, NULL, block_evict_pages_from_gpu(va_block, gpu, mm));
+    //
+    // Memory that was resident on a lost GPU is gone with it: there is nothing
+    // to copy back, and the copy would push to a dead channel and end in a
+    // global fatal error. block_destroy_gpu_state() below drops the residency.
+    if (uvm_parent_gpu_is_lost(gpu->parent))
+        status = NV_OK;
+    else
+        status = UVM_VA_BLOCK_RETRY_LOCKED(va_block, NULL, block_evict_pages_from_gpu(va_block, gpu, mm));
     if (status != NV_OK) {
         UVM_ERR_PRINT("Failed to evict GPU pages on GPU unregister: %s, GPU %s\n",
                       nvstatusToString(status),
