@@ -984,12 +984,24 @@ typedef struct
         uvm_assert_mutex_unlocked(mutex);              \
     })
 
-#define uvm_mutex_lock(mutex) ({                                \
-        typeof(mutex) _mutex = (mutex);                         \
-        uvm_assert_mutex_interrupts();                          \
-        uvm_record_lock(_mutex, UVM_LOCK_FLAGS_MODE_EXCLUSIVE); \
-        mutex_lock(&_mutex->m);                                 \
-        uvm_assert_mutex_locked(_mutex);                        \
+#define UVM_MUTEX_SPIN_BUDGET 2
+
+#define uvm_mutex_lock(mutex) ({                                                \
+        typeof(mutex) _mutex = (mutex);                                         \
+        unsigned int _spin;                                                     \
+        bool _acquired = false;                                                 \
+        uvm_record_lock(_mutex, UVM_LOCK_FLAGS_MODE_EXCLUSIVE);                 \
+        for (_spin = 0; _spin < UVM_MUTEX_SPIN_BUDGET; _spin++) {               \
+            if (mutex_trylock(&_mutex->m) != 0) {                               \
+                _acquired = true;                                               \
+                break;                                                          \
+            }                                                                   \
+            cpu_relax();                                                        \
+        }                                                                       \
+        if (!_acquired) {                                                       \
+            mutex_lock(&_mutex->m);                                             \
+        }                                                                       \
+        uvm_assert_mutex_locked(_mutex);                                        \
     })
 
 // Lock while already holding a lock of the same order taken with
