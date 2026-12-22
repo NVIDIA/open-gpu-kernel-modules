@@ -132,6 +132,11 @@ MODULE_PARM_DESC(enhanced_pcon_support,
 static bool enhanced_pcon_support = false;
 module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
 
+MODULE_PARM_DESC(dp_hdmi_dongle_max_tmds_mhz,
+                 "Override the maximum TMDS clock, in MHz, declared by passive DP->HDMI dongles (0 = use the declared limit, default). Exceeding the declared limit is out of spec and may cause a blank or unstable display");
+static unsigned int dp_hdmi_dongle_max_tmds_mhz = 0;
+module_param_named(dp_hdmi_dongle_max_tmds_mhz, dp_hdmi_dongle_max_tmds_mhz, uint, 0444);
+
 /* Fail allocating the RM core channel for NVKMS using the i-th method (see
  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
 MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
@@ -231,6 +236,11 @@ NvBool nvkms_conceal_vrr_caps(void)
 NvBool nvkms_enhanced_pcon_support(void)
 {
     return enhanced_pcon_support;
+}
+
+NvU32 nvkms_dp_hdmi_dongle_max_tmds_mhz(void)
+{
+    return dp_hdmi_dongle_max_tmds_mhz;
 }
 
 NvBool nvkms_output_rounding_fix(void)

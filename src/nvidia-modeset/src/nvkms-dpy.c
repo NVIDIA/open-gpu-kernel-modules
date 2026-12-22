@@ -1043,11 +1043,25 @@ void nvDpyProbeMaxPixelClock(NVDpyEvoPtr pDpyEvo)
      * Passive DP->DVI and DP->HDMI dongles may have a limit more
      * restrictive than the one described above.  Check whether one of
      * these dongles is in use, and override the limit accordingly.
+     *
+     * The dp_hdmi_dongle_max_tmds_mhz module parameter, if nonzero, replaces
+     * the limit declared by a DP->HDMI dongle.  The result is still clamped
+     * to the limit computed above.
      */
     passiveDpDongleType =
         DpyGetPassiveDpDongleType(pDpyEvo, &passiveDpDongleMaxPclkKHz);
 
     if (passiveDpDongleType != NV_EVO_PASSIVE_DP_DONGLE_UNUSED) {
+        const NvU32 maxTmdsMHz = nvkms_dp_hdmi_dongle_max_tmds_mhz();
+
+        if ((maxTmdsMHz != 0) &&
+            ((passiveDpDongleType == NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_1) ||
+             (passiveDpDongleType == NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2))) {
+            /* Saturate, so that the conversion to kHz cannot wrap. */
+            passiveDpDongleMaxPclkKHz =
+                NV_MIN(maxTmdsMHz, NV_U32_MAX / 1000) * 1000;
+        }
+
         pDpyEvo->maxPixelClockKHz = NV_MIN(passiveDpDongleMaxPclkKHz,
                                            pDpyEvo->maxPixelClockKHz);
         pDpyEvo->maxSingleLinkPixelClockKHz = pDpyEvo->maxPixelClockKHz;
