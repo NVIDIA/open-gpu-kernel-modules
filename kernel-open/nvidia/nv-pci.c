@@ -1635,6 +1635,21 @@ nv_pci_probe
     return rc;
 }
 
+/*
+ * The GPU fell off the bus: pciehp marked it disconnected, or its config
+ * space reads all ones.
+ */
+static NvBool nv_pci_is_surprise_removed(struct pci_dev *pci_dev)
+{
+    u16 vendor;
+
+    if (pci_channel_offline(pci_dev))
+        return NV_TRUE;
+
+    return (pci_read_config_word(pci_dev, PCI_VENDOR_ID, &vendor) != 0) ||
+           (vendor == 0xFFFF);
+}
+
 static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_use)
 {
     nv_linux_state_t *nvl = NULL;
@@ -1662,6 +1677,19 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
     }
 
     nv = NV_STATE_PTR(nvl);
+
+    /*
+     * An internal GPU that fell off the bus is gone just like an unplugged
+     * eGPU: its clients cannot be waited for (they may be blocked on it).
+     * Take the eGPU hot-unplug path, which removes the device with clients
+     * still active and frees it on their last close.
+     */
+    if (!nv->is_external_gpu && nv_pci_is_surprise_removed(pci_dev))
+    {
+        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
+                      "GPU fell off the bus; removing it as a hot-unplugged GPU\n");
+        nv->is_external_gpu = NV_TRUE;
+    }
 
 #if NV_IS_EXPORT_SYMBOL_GPL_iommu_dev_disable_feature
 #if defined(CONFIG_IOMMU_SVA) && \

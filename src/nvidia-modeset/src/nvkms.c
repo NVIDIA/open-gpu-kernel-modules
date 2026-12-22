@@ -6816,6 +6816,28 @@ static int suspendCounter = 0;
  * of suspend calls so that it can deallocate the core channels on the first
  * call to suspend(), and reallocate them on the last call to resume().
  */
+/*!
+ * Called from the PCI remove path, before the device is torn down.  If the
+ * GPU fell off the bus, mark every device using it as lost, so that teardown
+ * does not wait on hardware that will never respond.
+ */
+void nvKmsGpuRemoved(NvU32 gpuId)
+{
+    NVDevEvoPtr pDevEvo;
+
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        NvU32 sd;
+
+        for (sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+            if ((pDevEvo->pSubDevices[sd] != NULL) &&
+                (pDevEvo->pSubDevices[sd]->gpuId == gpuId)) {
+                nvEvoProbeGpuLost(pDevEvo);
+                break;
+            }
+        }
+    }
+}
+
 void nvKmsSuspend(NvU32 gpuId)
 {
     if (suspendCounter == 0) {

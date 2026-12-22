@@ -32,12 +32,69 @@
 #define NV_DMA_PUSHER_CHASE_PAD 5
 #define NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC 3000000 // 3 seconds
 
+/*
+ * A read from a PCIe device that is no longer present returns all ones.
+ * GET is always within the pushbuffer, so this value never occurs otherwise.
+ */
+#define NV_EVO_GPU_LOST_GET 0xFFFFFFFF
+#define NV_EVO_GPU_LOST_TIMEOUT_USEC 1000000 // 1 second
+
+/*
+ * Methods pushed after the GPU is lost are written here instead of into the
+ * pushbuffer, whose mapping may already be gone.  Twice the space that
+ * EvoDiscardPushBuffer() advertises, so any method (<= 1024 dwords) fits.
+ */
+static NvU32 EvoGpuLostScratch[2 * NV_DMA_EVO_PUSH_BUFFER_SIZE / sizeof(NvU32)];
+
 static void EvoCoreKickoff(NVDmaBufferEvoPtr push_buffer, NvU32 putOffset);
+static NvU32 EvoCoreReadGet(NVDmaBufferEvoPtr push_buffer);
+
+static void EvoDiscardPushBuffer(NVDmaBufferEvoPtr p)
+{
+    p->buffer = EvoGpuLostScratch;
+    p->fifo_free_count = NV_DMA_EVO_PUSH_BUFFER_SIZE / sizeof(NvU32);
+}
+
+void nvEvoMarkGpuLost(NVDevEvoPtr pDevEvo)
+{
+    if (!pDevEvo->gpuLost) {
+        pDevEvo->gpuLost = TRUE;
+        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                    "GPU is lost (fell off the bus); "
+                    "discarding display methods");
+    }
+}
+
+/*
+ * Check whether the GPU behind pDevEvo is still reachable, by reading GET of
+ * the core channel.  Must only be called while the GPU is expected to be
+ * powered (e.g. from the PCI remove path, which runtime-resumes the device).
+ */
+NvBool nvEvoProbeGpuLost(NVDevEvoPtr pDevEvo)
+{
+    if (pDevEvo->gpuLost) {
+        return TRUE;
+    }
+
+    if ((pDevEvo->core != NULL) && (pDevEvo->core->pb.control != NULL) &&
+        (EvoCoreReadGet(&pDevEvo->core->pb) == NV_EVO_GPU_LOST_GET)) {
+        nvEvoMarkGpuLost(pDevEvo);
+    }
+
+    return pDevEvo->gpuLost;
+}
 
 void nvDmaKickoffEvo(NVEvoChannelPtr pChannel)
 {
     NVDmaBufferEvoPtr p = &pChannel->pb;
-    NvU32 putOffset = (NvU32)((char *)p->buffer - (char *)p->base);
+    NvU32 putOffset;
+
+    if (p->pDevEvo->gpuLost) {
+        EvoDiscardPushBuffer(p);
+        return;
+    }
+
+    putOffset = (NvU32)((char *)p->buffer - (char *)p->base);
 
     if (p->put_offset == putOffset) {
         return;
@@ -78,6 +135,10 @@ NvBool nvEvoPollForEmptyChannel(NVEvoChannelPtr pChannel, NvU32 sd,
     NVDmaBufferEvoPtr push_buffer = &pChannel->pb;
 
     do {
+        if (push_buffer->pDevEvo->gpuLost) {
+            break;
+        }
+
         if (EvoCoreReadGet(push_buffer) == push_buffer->put_offset) {
             break;
         }
@@ -98,7 +159,13 @@ void nvEvoMakeRoom(NVEvoChannelPtr pChannel, NvU32 count)
     NvU32 getOffset;
     NvU32 putOffset;
     NvU64 startTime = 0;
+    NvU64 lostStartTime = 0;
     const NvU64 timeout = 5000000; /* 5 seconds */
+
+    if (push_buffer->pDevEvo->gpuLost) {
+        EvoDiscardPushBuffer(push_buffer);
+        return;
+    }
 
     putOffset = (NvU32) ((char *)push_buffer->buffer -
                          (char *)push_buffer->base);
@@ -112,6 +179,25 @@ void nvEvoMakeRoom(NVEvoChannelPtr pChannel, NvU32 count)
 
     while (1) {
         getOffset = EvoCoreReadGet(push_buffer);
+
+        /*
+         * GET reads as all ones once the GPU fell off the bus; it will never
+         * make progress again.  Require it to persist for a while, then stop
+         * waiting instead of spinning forever with nvkms_lock held.
+         */
+        if (getOffset == NV_EVO_GPU_LOST_GET) {
+            if (nvExceedsTimeoutUSec(push_buffer->pDevEvo, &lostStartTime,
+                                     NV_EVO_GPU_LOST_TIMEOUT_USEC)) {
+                nvEvoMarkGpuLost(push_buffer->pDevEvo);
+            }
+            if (push_buffer->pDevEvo->gpuLost) {
+                EvoDiscardPushBuffer(push_buffer);
+                return;
+            }
+            nvkms_yield();
+            continue;
+        }
+        lostStartTime = 0;
 
         if (putOffset >= getOffset) {
             push_buffer->fifo_free_count =
@@ -204,7 +290,14 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
 
     // While the completion notifier is not set to done_true
     do {
-        const NvU32 val = *pNotifier;
+        NvU32 val;
+
+        /* Nothing will ever complete on a lost GPU; report completion. */
+        if (pDevEvo->gpuLost) {
+            return TRUE;
+        }
+
+        val = *pNotifier;
         const NvU32 done_mask = DRF_SHIFTMASK(done_extent_bit:done_base_bit);
         const NvU32 done_val = done_value << done_base_bit;
 
@@ -219,14 +312,23 @@ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
         if (nvExceedsTimeoutUSec(
                 pDevEvo,
                 &startTime,
-                NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC) &&
-            (p->put_offset == EvoCoreReadGet(p)))
+                NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC))
         {
-            nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
-                         "Lost display notification (%d:0x%08x); "
-                         "continuing.", sd, val);
-            EvoWriteNotifier(pNotifier, done_value << done_base_bit);
-            return TRUE;
+            const NvU32 getOffset = EvoCoreReadGet(p);
+
+            /* GET reads all ones: the GPU fell off the bus. */
+            if (getOffset == NV_EVO_GPU_LOST_GET) {
+                nvEvoMarkGpuLost(pDevEvo);
+                return TRUE;
+            }
+
+            if (p->put_offset == getOffset) {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                             "Lost display notification (%d:0x%08x); "
+                             "continuing.", sd, val);
+                EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+                return TRUE;
+            }
         }
 
         nvkms_yield();

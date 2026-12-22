@@ -35,6 +35,8 @@
 void nvDmaKickoffEvo(NVEvoChannelPtr);
 
 void nvEvoMakeRoom(NVEvoChannelPtr pChannel, NvU32 count);
+void nvEvoMarkGpuLost(NVDevEvoPtr pDevEvo);
+NvBool nvEvoProbeGpuLost(NVDevEvoPtr pDevEvo);
 void nvWriteEvoCoreNotifier(const NVDispEvoRec *, NvU32 offset, NvU32 value);
 
 NvBool nvEvoIsCoreNotifierComplete(NVDispEvoPtr pDispEvo,

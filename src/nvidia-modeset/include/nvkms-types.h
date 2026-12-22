@@ -1012,6 +1012,13 @@ typedef struct _NVEvoDevRec {
     NvU32               allocRefCnt; /* number of ALLOC_DEVICE calls */
     NVListRec           devListEntry;
 
+    /*
+     * The GPU fell off the bus (surprise removal). Once set, display methods
+     * are discarded and no wait on the hardware is attempted, so that device
+     * teardown and client close can complete without the GPU.
+     */
+    NvBool              gpuLost;
+
     /* array of gpuIds opened with nvkms_open_gpu() */
     NvU32               openedGpuIds[NV0000_CTRL_GPU_MAX_ATTACHED_GPUS];
 
