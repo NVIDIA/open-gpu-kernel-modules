@@ -22,8 +22,7 @@
  */
 
 #define  __NO_VERSION__
-
-#include "conftest.h"
+#define NV_SEMA_SPIN_BUDGET 8
 #include "os-interface.h"
 #include "nv-linux.h"
 #include "nv-pci.h"
@@ -310,11 +309,22 @@ NV_STATUS NV_API_CALL os_acquire_semaphore
 )
 {
     os_semaphore_t *os_sema = (os_semaphore_t *)pSema;
+    unsigned int spin;
 
     if (!NV_MAY_SLEEP())
     {
         return NV_ERR_INVALID_REQUEST;
     }
+
+    for (spin = 0; spin < NV_SEMA_SPIN_BUDGET; spin++)
+    {
+        if (down_trylock(os_sema) == 0)
+        {
+            return NV_OK;
+        }
+        cpu_relax();
+    }
+
     down(os_sema);
     return NV_OK;
 }
