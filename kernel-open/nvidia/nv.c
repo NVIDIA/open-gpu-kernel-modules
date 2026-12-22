@@ -2804,6 +2804,7 @@ nvidia_ioctl(
         case NV_ESC_ATTACH_GPUS_TO_FD:
         {
             size_t num_arg_gpus = arg_size / sizeof(NvU32);
+            void *new_attached_gpus = NULL;
             size_t i;
 
             NV_CTL_DEVICE_ONLY(nv);
@@ -2814,15 +2815,27 @@ nvidia_ioctl(
                 goto done;
             }
 
-            /* atomically check and alloc attached_gpus */
+            NV_KMALLOC(new_attached_gpus, arg_size);
+            if (new_attached_gpus == NULL)
+            {
+                nv_printf(NV_DBG_ERRORS,
+                        "NVRM: failed to allocate attached gpus memory\n");
+                status = -ENOMEM;
+                goto done;
+            }
+
+            /* atomically check and publish attached_gpus */
             down(&nvl->ldata_lock);
 
             if (nvlfp->num_attached_gpus != 0)
             {
                 up(&nvl->ldata_lock);
+                NV_KFREE(new_attached_gpus, arg_size);
                 status = -EINVAL;
                 goto done;
             }
+
+            nvlfp->attached_gpus = new_attached_gpus;
 
             NV_KMALLOC(nvlfp->attached_gpus, arg_size);
             if (nvlfp->attached_gpus == NULL)
