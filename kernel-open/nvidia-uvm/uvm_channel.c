@@ -620,9 +620,9 @@ static NV_STATUS channel_reserve_in_pool(uvm_channel_pool_t *pool,
 
             if (reserve_type == UVM_CHANNEL_RESERVE_WITH_P2P && channel->suspended_p2p)
                 return NV_ERR_BUSY_RETRY;
-
-            UVM_SPIN_LOOP(&spin);
         }
+
+        UVM_SPIN_LOOP(&spin);
     }
 
     UVM_ASSERT_MSG(0, "Cannot get here?!\n");
