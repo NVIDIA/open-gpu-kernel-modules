@@ -332,13 +332,20 @@ NV_STATUS uvm_tracker_wait(uvm_tracker_t *tracker)
 {
     NV_STATUS status = NV_OK;
     uvm_spin_loop_t spin;
+    unsigned int spin_count = 0;
 
     uvm_spin_loop_init(&spin);
     while (!uvm_tracker_is_completed(tracker) && status == NV_OK) {
-        if (UVM_SPIN_LOOP(&spin) == NV_ERR_TIMEOUT_RETRY)
-            uvm_tracker_print_pending_pushes(tracker);
+        NV_STATUS spin_status = UVM_SPIN_LOOP(&spin);
 
-        status = uvm_tracker_check_errors(tracker);
+        if (spin_status == NV_ERR_TIMEOUT_RETRY) {
+            uvm_tracker_print_pending_pushes(tracker);
+            status = uvm_tracker_check_errors(tracker);
+            spin_count = 0;
+        }
+        else if ((++spin_count & 0x7U) == 0) {
+            status = uvm_tracker_check_errors(tracker);
+        }
     }
 
     if (status != NV_OK) {
