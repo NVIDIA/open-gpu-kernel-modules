@@ -1040,22 +1040,25 @@ rmapiDelPendingClients
 {
     RmClient **ppClient;
     RmClient  *pClient;
-    RsClient  *pRsClient;
-    RS_ITERATOR it;
-    RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
     ppClient = serverutilGetFirstClientUnderLock();
     while (ppClient)
     {
         pClient = *ppClient;
-        pRsClient = staticCast(pClient, RsClient);
         ppClient = serverutilGetNextClientUnderLock(ppClient);
         if ((pClient->Flags & RMAPI_CLIENT_FLAG_DELETE_PENDING) != 0)
         {
-            // Only free clients that have no devices left
-            it = clientRefIter(pRsClient, NULL, classId(Device), RS_ITERATE_CHILDREN, NV_TRUE);
-            if (!clientRefIterNext(pRsClient, &it))
-                pRmApi->Free(pRmApi, pRsClient->hClient, pRsClient->hClient);
+            //
+            // Keep the client itself: its devices on the removed GPU were
+            // freed by rmapiDelPendingDevices().  The process (or the
+            // rmobjexportimport.c export client) still holds the client handle
+            // and keeps using it -- user-space drivers have one client per
+            // process -- so freeing it would break every later call from that
+            // process, including allocating a device on the GPU re-probed
+            // after it fell off the bus.  An empty client is freed as usual
+            // when its owner closes it.
+            //
+            pClient->Flags &= ~RMAPI_CLIENT_FLAG_DELETE_PENDING;
         }
     }
 }
