@@ -29,6 +29,7 @@
 #include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/bug.h>
+#include <linux/sched.h>
 
 // Today's implementation is a little simpler and more limited than the
 // API description allows for in nv-kthread-q.h. Details include:
@@ -225,6 +226,7 @@ int nv_kthread_q_init_on_node(nv_kthread_q_t *q, const char *q_name, int preferr
         return err;
     }
 
+    sched_set_fifo_low(q->q_kthread);
     wake_up_process(q->q_kthread);
 
     return 0;
@@ -257,6 +259,7 @@ static int _raw_q_schedule(nv_kthread_q_t *q, nv_kthread_q_item_t *q_item)
     return ret;
 }
 
+
 void nv_kthread_q_item_init(nv_kthread_q_item_t *q_item,
                             nv_q_func_t function_to_run,
                             void *function_args)
@@ -278,6 +281,7 @@ int nv_kthread_q_schedule_q_item(nv_kthread_q_t *q,
 
     return _raw_q_schedule(q, q_item);
 }
+
 
 static void _q_flush_function(void *args)
 {
