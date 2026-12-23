@@ -538,6 +538,15 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
         return -EINVAL;
     }
 
+    if (commit && nv_dev->hasInheritedActiveHeads) {
+        for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+            if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
+                nv_dev->hasInheritedActiveHeads = NV_FALSE;
+                break;
+            }
+        }
+    }
+
 #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
     if (commit) {
         struct drm_connector *connector;
@@ -590,7 +599,49 @@ int nv_drm_atomic_check(struct drm_device *dev,
     bool cursor_surface_changed;
     bool cursor_only_commit;
 
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
     bool infoframe_changed;
+
+    /*
+     * On the first modeset after seamless kexec takeover, NVKMS has
+     * modesetOwnerOrSubOwnerChanged=TRUE and shuts down any head omitted
+     * from requestedHeadsBitMask. Include all other active inherited CRTCs
+     * so NVKMS keeps them lit in sync with DRM's adopted CRTC state.
+     */
+    if (nv_dev->hasInheritedActiveHeads && state->allow_modeset) {
+        bool any_modeset = false;
+
+        for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+            if (crtc_state->mode_changed ||
+                crtc_state->active_changed ||
+                crtc_state->connectors_changed ||
+                (crtc->state != NULL &&
+                 (crtc_state->active != crtc->state->active ||
+                  crtc_state->connector_mask != crtc->state->connector_mask))) {
+                any_modeset = true;
+                break;
+            }
+        }
+
+        if (any_modeset) {
+            nv_drm_for_each_crtc(crtc, dev) {
+                struct drm_crtc_state *other_state =
+                    drm_atomic_get_crtc_state(state, crtc);
+                if (IS_ERR(other_state)) {
+                    ret = PTR_ERR(other_state);
+                    goto done;
+                }
+                if (other_state->active) {
+                    other_state->mode_changed = true;
+                    ret = drm_atomic_add_affected_planes(state, crtc);
+                    if (ret != 0) {
+                        goto done;
+                    }
+                }
+            }
+        }
+    }
+
     for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 
         /*
