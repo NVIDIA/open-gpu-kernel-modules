@@ -430,6 +430,7 @@ static inline void nvEvoLatchSeamlessKexecHandover(NVDevEvoPtr pDevEvo)
     pDevEvo->seamlessKexecHandover = TRUE;
     pDevEvo->skipConsoleRestore = TRUE;
 }
+void nvEvoQuiesceVrrForSeamlessKexec(NVDevEvoPtr pDevEvo);
 void nvEvoEnableMergeModePostModeset(NVDispEvoRec *pDispEvo,
                                      const NvU32 headsMask,
                                      NVEvoUpdateState *pUpdateState);

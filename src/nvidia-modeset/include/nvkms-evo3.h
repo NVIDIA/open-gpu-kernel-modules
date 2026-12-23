@@ -112,6 +112,15 @@ NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
                                   enum nvKmsPixelDepth *pPixelDepth,
                                   NvBool *pWindowsAligned);
 
+NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
+                               NvU32 head,
+                               NvU32 *pStallLockRaw,
+                               NvU32 *pDispRateRaw,
+                               NvU32 *pDscCtrlRaw,
+                               NvU32 *pHeadCtrlRaw,
+                               NvBool *pVrrStallActive,
+                               NvBool *pCrashLockUnstall);
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,

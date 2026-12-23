@@ -5382,9 +5382,32 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                 allWindowsAligned = FALSE;
             }
 
+            NvU32 priSorRaw = NV_INVALID_OR, secSorRaw = NV_INVALID_OR;
+            NvS32 priSor = -1, secSor = -1;
+            NvU32 priStall = 0, priRate = 0, priDsc = 0;
+            NvU32 secStall = 0, secRate = 0, secDsc = 0;
+
+            if (nvEvoFindArmedSorForHead3(pDevEvo, primaryHead, &priSorRaw, NULL)) {
+                priSor = (NvS32)priSorRaw;
+            }
+            nvEvoReadArmedHeadDiag3(pDevEvo, primaryHead,
+                                    &priStall, &priRate, &priDsc,
+                                    NULL, NULL, NULL);
+            if (numHwHeads == 2) {
+                NvU32 secHead = BIT_IDX_32(hwHeadsMask & ~NVBIT(primaryHead));
+                if (secHead < pDevEvo->numHeads) {
+                    if (nvEvoFindArmedSorForHead3(pDevEvo, secHead, &secSorRaw, NULL)) {
+                        secSor = (NvS32)secSorRaw;
+                    }
+                    nvEvoReadArmedHeadDiag3(pDevEvo, secHead,
+                                            &secStall, &secRate, &secDsc,
+                                            NULL, NULL, NULL);
+                }
+            }
+
             inheritedCount++;
             nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
-                         "Seamless kexec takeover: inherited active apiHead %u (hwHeads=0x%x, %ux%u@%u.%03uHz, pclk=%lluHz, dpy=0x%x, windowsAligned=%u)",
+                         "Seamless kexec takeover: inherited active apiHead %u (hwHeads=0x%x, %ux%u@%u.%03uHz, pclk=%lluHz, dpy=0x%x, windowsAligned=%u, sor=%d/%d, stall=0x%x/0x%x, rate=0x%x/0x%x, dsc=0x%x/0x%x)",
                          apiHead,
                          hwHeadsMask,
                          kmsMode.timings.hVisible,
@@ -5393,7 +5416,11 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                          kmsMode.timings.RRx1k % 1000U,
                          (unsigned long long)kmsMode.timings.pixelClockHz,
                          nvDpyIdToNvU32(pApiHeadState->inheritedMode.dpyId),
-                         windowsAligned ? 1U : 0U);
+                         windowsAligned ? 1U : 0U,
+                         priSor, secSor,
+                         priStall, secStall,
+                         priRate, secRate,
+                         priDsc, secDsc);
         }
     }
 
@@ -9192,6 +9219,33 @@ void nvSetSwapBarrierNotifyEvo(NVDispEvoPtr pDispEvo,
  *
  * \return TRUE if the device was freed, FALSE otherwise.
  */
+void nvEvoQuiesceVrrForSeamlessKexec(NVDevEvoPtr pDevEvo)
+{
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex;
+
+    if (pDevEvo == NULL || pDevEvo->displaylessHw ||
+        pDevEvo->core == NULL || pDevEvo->coreInitMethodsPending ||
+        !pDevEvo->vrr.enabled) {
+        return;
+    }
+
+    nvCancelVrrFrameReleaseTimers(pDevEvo, ~0u);
+
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        NVEvoUpdateState updateState = { };
+
+        nvDisableVrr(pDispEvo, &updateState);
+        if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
+            nvEvoUpdateAndKickOff(pDispEvo, TRUE /* sync */,
+                                  &updateState, TRUE /* releaseElv */);
+        }
+    }
+
+    nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                "Seamless kexec display quiesce: disabled active VRR (ONE_SHOT -> CONTINUOUS) before handover");
+}
+
 NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
 {
     if (pDevEvo == NULL) {
@@ -9208,6 +9262,7 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
 
     if (pDevEvo->pNvKmsOpenDev != NULL) {
         if (nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) {
+            nvEvoQuiesceVrrForSeamlessKexec(pDevEvo);
             nvEvoLatchSeamlessKexecHandover(pDevEvo);
             nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                         "Seamless kexec handover armed: skipping console restore/head shutdown on device free");

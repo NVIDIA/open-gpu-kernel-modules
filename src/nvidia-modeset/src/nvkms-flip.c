@@ -707,6 +707,7 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
         nvUpdateUpdateState(pDevEvo, &coreUpdate, pDevEvo->core);
         nvEvoUpdateAndKickOff(pDevEvo->pDispEvo[0], TRUE /* sync */,
                               &coreUpdate, TRUE /* releaseElv */);
+        nvClearInheritedVrrStallLock(pDevEvo->pDispEvo[0]);
         nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                     "Seamless kexec takeover: flushed pending core init methods without modeset");
     }

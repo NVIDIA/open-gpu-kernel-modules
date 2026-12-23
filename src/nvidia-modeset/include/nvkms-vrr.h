@@ -45,6 +45,7 @@ void nvAdjustHwModeTimingsForVrrEvo(
 
 NvBool nvAnyActiveVrrHeads(const NVDevEvoRec *pDevEvo);
 void nvDisableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState);
+void nvClearInheritedVrrStallLock(NVDispEvoRec *pDispEvo);
 void nvEnableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState);
 void nvCancelVrrFrameReleaseTimers(NVDevEvoPtr pDevEvo,
                                    const NvU32 applyAllowVrrApiHeadMask);

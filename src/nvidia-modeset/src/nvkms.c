@@ -6877,6 +6877,7 @@ void nvKmsSeamlessKexecQuiesce(NvBool enable)
 
     FOR_ALL_EVO_DEVS(pDevEvo) {
         if (enable) {
+            nvEvoQuiesceVrrForSeamlessKexec(pDevEvo);
             nvEvoLatchSeamlessKexecHandover(pDevEvo);
             nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                         "Seamless kexec display quiesce armed (PRESERVE_HW active)");

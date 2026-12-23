@@ -1208,6 +1208,18 @@ Group * ConnectorImpl::resume(bool firmwareLinkHandsOff,
     NvU64 previousAllocatedDpTunnelBw = allocatedDpTunnelBw;
     notifyLongPulse(plugged);
 
+    if (firmwareDPActive && !firmwareLinkHandsOff && plugged)
+    {
+        unsigned laneCount = 0;
+        NvU64 linkRate = 0;
+        bool bFECEnabled = false;
+        getCurrentLinkConfigWithFEC(laneCount, linkRate, bFECEnabled);
+        if (bFECEnabled)
+        {
+            this->bFECEnable = true;
+        }
+    }
+
     // Reallocate DP BW for all connected and known clients
     updateDpTunnelBwAllocation();
     if (previousAllocatedDpTunnelBw != allocatedDpTunnelBw)

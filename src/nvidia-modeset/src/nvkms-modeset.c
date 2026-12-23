@@ -3763,6 +3763,10 @@ ApplyProposedModeSetHwStateOneDisp(
                  sizeof(pWorkArea->modesetUpdateState));
 
     nvDisableVrr(pDispEvo, &pWorkArea->modesetUpdateState.updateState);
+    if (pDevEvo->seamlessKexecInherited ||
+        (updateCoreFirst && nvkms_seamless_kexec_display())) {
+        nvClearInheritedVrrStallLock(pDispEvo);
+    }
 
     /* Record the current flip state. */
     for (head = 0; head < NVKMS_MAX_HEADS_PER_DISP; head++) {

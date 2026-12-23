@@ -1692,6 +1692,62 @@ void nvEvoPopulateInheritedMergeHeadControl3(NVDevEvoPtr pDevEvo,
     pSecondaryHC->flipLock = TRUE;
 }
 
+NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
+                               NvU32 head,
+                               NvU32 *pStallLockRaw,
+                               NvU32 *pDispRateRaw,
+                               NvU32 *pDscCtrlRaw,
+                               NvU32 *pHeadCtrlRaw,
+                               NvBool *pVrrStallActive,
+                               NvBool *pCrashLockUnstall)
+{
+    const void *pCoreDma;
+    NvU32 stallRaw, rateRaw, dscRaw, ctrlRaw;
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    stallRaw = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_STALL_LOCK(head));
+    rateRaw  = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_DISPLAY_RATE(head));
+    dscRaw   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_DSC_CONTROL(head));
+    ctrlRaw  = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_CONTROL(head));
+
+    if (stallRaw == 0xFFFFFFFFU || rateRaw == 0xFFFFFFFFU ||
+        ctrlRaw == 0xFFFFFFFFU) {
+        return FALSE;
+    }
+
+    if (pStallLockRaw != NULL) {
+        *pStallLockRaw = stallRaw;
+    }
+    if (pDispRateRaw != NULL) {
+        *pDispRateRaw = rateRaw;
+    }
+    if (pDscCtrlRaw != NULL) {
+        *pDscCtrlRaw = (dscRaw == 0xFFFFFFFFU) ? 0U : dscRaw;
+    }
+    if (pHeadCtrlRaw != NULL) {
+        *pHeadCtrlRaw = ctrlRaw;
+    }
+    if (pVrrStallActive != NULL) {
+        *pVrrStallActive =
+            (DRF_VAL(C37D, _HEAD_SET_STALL_LOCK, _ENABLE, stallRaw) !=
+                NVC37D_HEAD_SET_STALL_LOCK_ENABLE_FALSE) ||
+            (DRF_VAL(C37D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE, rateRaw) !=
+                NVC37D_HEAD_SET_DISPLAY_RATE_RUN_MODE_CONTINUOUS);
+    }
+    if (pCrashLockUnstall != NULL) {
+        *pCrashLockUnstall =
+            (DRF_VAL(C37D, _HEAD_SET_STALL_LOCK, _UNSTALL_MODE, stallRaw) ==
+                NVC37D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_CRASH_LOCK);
+    }
+
+    return TRUE;
+}
+
 NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
                                   NvU32 head,
                                   NVHwModeTimingsEvo *pHwTimings,
