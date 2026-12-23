@@ -1705,7 +1705,7 @@ struct NvKmsKapiFunctionsTable {
         struct NvKmsKapiVblankIntrCallback *pCallback);
 };
 
-#define NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION 1U
+#define NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION 2U
 
 struct NvKmsKapiSeamlessKexecFunctionsTable {
     NvU32 abiVersion;
@@ -1726,6 +1726,12 @@ struct NvKmsKapiSeamlessKexecFunctionsTable {
      * skips head shutdown and emits PRESERVE_HW on core/window channel free.
      */
     void (*kexecQuiesce)(void);
+
+    /*
+     * Query whether outgoing seamless kexec quiesce is currently armed
+     * (distinct from boot-time incoming seamless_kexec_display takeover).
+     */
+    NvBool (*isKexecQuiesceArmed)(void);
 };
 
 NvBool nvKmsKapiGetSeamlessKexecFunctionsTable(

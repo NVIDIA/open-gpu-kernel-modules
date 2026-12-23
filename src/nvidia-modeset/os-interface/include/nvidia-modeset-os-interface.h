@@ -411,6 +411,7 @@ void nvkms_unregister_backlight(struct nvkms_backlight_device *nvkms_bd);
 #define NVKMS_SEAMLESS_HANDOVER (1U << 0)
 
 NvBool nvkms_seamless_kexec_display(void);
+NvBool nvkms_seamless_kexec_quiesce_armed(void);
 void nvkms_seamless_kexec_quiesce(void);
 
 #endif /* _NVIDIA_MODESET_OS_INTERFACE_H_ */

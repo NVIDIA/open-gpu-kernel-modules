@@ -4463,6 +4463,7 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
     AssignReplySuccess(pDevEvo, pRequest, pReply, pWorkArea);
 
     pDevEvo->skipConsoleRestore = FALSE;
+    pDevEvo->seamlessKexecInherited = FALSE;
 
     pDevEvo->modesetOwnerOrSubOwnerChanged = FALSE;
 
@@ -4480,6 +4481,7 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
         }
 
         for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            pDispEvo->apiHeadState[apiHead].inheritedMode.valid = FALSE;
             if (pWorkArea->sd[dispIndex].apiHead[apiHead].oldActiveRmId != 0x0) {
                 nvRmFreeDisplayId(
                     pDispEvo,

@@ -4217,6 +4217,11 @@ static void KexecQuiesce(void)
     nvkms_seamless_kexec_quiesce();
 }
 
+static NvBool IsKexecQuiesceArmed(void)
+{
+    return nvkms_seamless_kexec_quiesce_armed();
+}
+
 
 NvBool nvKmsKapiGetFunctionsTableInternal
 (
@@ -4328,6 +4333,7 @@ NvBool nvKmsKapiGetSeamlessKexecFunctionsTableInternal
 
     funcsTable->getInheritedHeadMode = GetInheritedHeadMode;
     funcsTable->kexecQuiesce = KexecQuiesce;
+    funcsTable->isKexecQuiesceArmed = IsKexecQuiesceArmed;
 
     return NV_TRUE;
 }

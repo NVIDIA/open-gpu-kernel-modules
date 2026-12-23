@@ -5683,7 +5683,7 @@ NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo)
     if (NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
                 NV0073_CTRL_SYSTEM_CAPS_CROSS_BAR_SUPPORTED)) {
 
-        if ((nvkms_seamless_kexec_display() || pDevEvo->seamlessKexecHandover) &&
+        if ((nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) &&
             !nvAllHeadsInactive(pDevEvo)) {
             nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                         "Seamless kexec resume: preserving active display heads and SOR assignments");
@@ -8941,7 +8941,7 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
     FreeDIFRState(pDevEvo);
 
     if (pDevEvo->pNvKmsOpenDev != NULL) {
-        if (nvkms_seamless_kexec_display() || pDevEvo->seamlessKexecHandover) {
+        if (nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) {
             nvEvoLatchSeamlessKexecHandover(pDevEvo);
             nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                         "Seamless kexec handover armed: skipping console restore/head shutdown on device free");

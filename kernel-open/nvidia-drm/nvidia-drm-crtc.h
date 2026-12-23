@@ -74,9 +74,16 @@ struct nv_drm_crtc {
     /**
      * @flip_list_lock:
      *
-     * Spinlock to protect @flip_list.
+     * Spinlock to protect @flip_list and @inherited_unflipped.
      */
     spinlock_t flip_list_lock;
+
+    /*
+     * True after seamless kexec CRTC adoption until nvidia-drm submits its
+     * first flip on this CRTC; suppresses spurious empty-queue WARN_ON from
+     * hardware awaken flushes when inherited windows are torn down.
+     */
+    bool inherited_unflipped;
 
     /**
      * @modeset_permission_filep:
@@ -340,6 +347,7 @@ static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
                                             struct nv_drm_flip *nv_flip)
 {
     spin_lock(&nv_crtc->flip_list_lock);
+    nv_crtc->inherited_unflipped = false;
     list_add(&nv_flip->list_entry, &nv_crtc->flip_list);
     spin_unlock(&nv_crtc->flip_list_lock);
 }

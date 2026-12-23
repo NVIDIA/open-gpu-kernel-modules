@@ -1012,6 +1012,13 @@ void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
         return;
     }
 
+    spin_lock(&nv_crtc->flip_list_lock);
+    if (nv_crtc->inherited_unflipped && list_empty(&nv_crtc->flip_list)) {
+        spin_unlock(&nv_crtc->flip_list_lock);
+        return;
+    }
+    spin_unlock(&nv_crtc->flip_list_lock);
+
     __nv_drm_handle_flip_event(nv_crtc);
 }
 

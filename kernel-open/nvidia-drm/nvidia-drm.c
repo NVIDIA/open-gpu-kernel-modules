@@ -64,6 +64,7 @@ int nv_drm_init(void)
     nvKmsSeamlessFuncsTable.versionString = NV_VERSION_STRING;
     nvKmsSeamlessFuncsTable.getInheritedHeadMode = NULL;
     nvKmsSeamlessFuncsTable.kexecQuiesce = NULL;
+    nvKmsSeamlessFuncsTable.isKexecQuiesceArmed = NULL;
 
     if (nvKmsKapiGetSeamlessKexecFunctionsTable(&nvKmsSeamlessFuncsTable)) {
         nvKmsSeamless = &nvKmsSeamlessFuncsTable;

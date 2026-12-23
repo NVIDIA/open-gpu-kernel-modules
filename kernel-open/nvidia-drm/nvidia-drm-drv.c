@@ -1038,9 +1038,16 @@ static int nv_drm_dev_load(struct drm_device *dev)
     return 0;
 }
 
+static inline bool nv_drm_seamless_kexec_quiesce_armed(void)
+{
+    return nvKmsSeamless != NULL &&
+           nvKmsSeamless->isKexecQuiesceArmed != NULL &&
+           nvKmsSeamless->isKexecQuiesceArmed();
+}
+
 static void nv_drm_arm_seamless_kexec_unload(struct nv_drm_device *nv_dev)
 {
-    if (!nv_drm_seamless_kexec_display_module_param || nv_dev == NULL) {
+    if (!nv_drm_seamless_kexec_quiesce_armed() || nv_dev == NULL) {
         return;
     }
 
@@ -1058,6 +1065,7 @@ static void nv_drm_dev_unload(struct drm_device *dev)
     struct NvKmsKapiDevice *pDevice = NULL;
 
     struct nv_drm_device *nv_dev = to_nv_device(dev);
+    const bool seamless_quiesce = nv_drm_seamless_kexec_quiesce_armed();
 
     NV_DRM_DEV_LOG_INFO(nv_dev, "Unloading driver");
 
@@ -1067,21 +1075,21 @@ static void nv_drm_dev_unload(struct drm_device *dev)
 
     /* Release modeset ownership if fbdev is enabled */
 
-    if (nv_drm_seamless_kexec_display_module_param) {
+    if (seamless_quiesce) {
         nv_drm_arm_seamless_kexec_unload(nv_dev);
         nv_drm_drain_pending_flips(nv_dev, true);
     }
 
 #if defined(NV_DRM_FBDEV_AVAILABLE)
     if (nv_dev->hasFramebufferConsole) {
-        if (!nv_drm_seamless_kexec_display_module_param) {
+        if (!seamless_quiesce) {
             drm_atomic_helper_shutdown(dev);
         }
         nvKms->releaseOwnership(nv_dev->pDevice);
     }
 #endif
 
-    if (nv_drm_seamless_kexec_display_module_param) {
+    if (seamless_quiesce) {
         nv_drm_detach_states_for_seamless_unload(nv_dev);
     }
 
@@ -1236,7 +1244,7 @@ void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
     nv_drm_revoke_sub_ownership(dev);
 
     if (!nv_dev->hasFramebufferConsole) {
-        if (!nv_drm_seamless_kexec_display_module_param) {
+        if (!nv_drm_seamless_kexec_quiesce_armed()) {
             int err;
 
             /*
@@ -1596,6 +1604,7 @@ static int nv_drm_grant_sub_ownership(struct drm_device *dev,
      * When creating an ownership grant, shut down all heads and disable flip
      * notifications.
      */
+    nv_dev->hasInheritedActiveHeads = NV_FALSE;
     ret = nv_drm_atomic_helper_disable_all(dev, pctx);
     if (ret != 0) {
         NV_DRM_DEV_LOG_ERR(
@@ -2291,9 +2300,7 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
 
 #if defined(NV_DRM_FBDEV_AVAILABLE)
     if (nv_drm_fbdev_module_param &&
-        drm_core_check_feature(dev, DRIVER_MODESET) &&
-        !(nv_drm_seamless_kexec_display_module_param &&
-          nv_dev->hasInheritedActiveHeads)) {
+        drm_core_check_feature(dev, DRIVER_MODESET)) {
 
         if (bus_is_pci) {
             struct pci_dev *pdev = to_pci_dev(device);
@@ -2333,13 +2340,21 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
                 NV_DRM_DEV_LOG_INFO(nv_dev, "Invalid framebuffer console info");
             }
         }
-        #if defined(NV_DRM_CLIENT_AVAILABLE)
-        drm_client_setup(dev, NULL);
-        #elif defined(NV_DRM_FBDEV_TTM_AVAILABLE)
-        drm_fbdev_ttm_setup(dev, 32);
-        #elif defined(NV_DRM_FBDEV_GENERIC_AVAILABLE)
-        drm_fbdev_generic_setup(dev, 32);
-        #endif
+
+        if (!(nv_drm_seamless_kexec_display_module_param &&
+              nv_dev->hasInheritedActiveHeads)) {
+            #if defined(NV_DRM_CLIENT_AVAILABLE)
+            drm_client_setup(dev, NULL);
+            #elif defined(NV_DRM_FBDEV_TTM_AVAILABLE)
+            drm_fbdev_ttm_setup(dev, 32);
+            #elif defined(NV_DRM_FBDEV_GENERIC_AVAILABLE)
+            drm_fbdev_generic_setup(dev, 32);
+            #endif
+        } else {
+            NV_DRM_DEV_LOG_INFO(
+                nv_dev,
+                "Seamless kexec takeover: evicted conflicting boot framebuffer and skipped fbdev console takeover");
+        }
 
         /*
          * The fbdev setup functions above may override the
@@ -2561,7 +2576,7 @@ void nv_drm_suspend_resume(NvBool suspend)
 #if defined(NV_DRM_FBDEV_AVAILABLE)
             drm_fb_helper_set_suspend_unlocked(dev->fb_helper, 1);
 #endif
-            if (!nv_drm_seamless_kexec_display_module_param) {
+            if (!nv_drm_seamless_kexec_quiesce_armed()) {
                 drm_mode_config_reset(dev);
             }
         } else {

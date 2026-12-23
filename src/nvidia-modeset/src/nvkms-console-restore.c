@@ -783,7 +783,7 @@ NvBool nvEvoRestoreConsole(NVDevEvoPtr pDevEvo, const NvBool allowMST)
         goto done;
     }
 
-    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_display()) {
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
         nvEvoLatchSeamlessKexecHandover(pDevEvo);
         ret = TRUE;
         goto done;

@@ -153,9 +153,13 @@ static bool nvkms_initialized = false;
 
 NvBool nvkms_seamless_kexec_display(void)
 {
-    return seamless_kexec_display ||
-           ((atomic_read(&nvkms_seamless_handover_flags) &
-             NVKMS_SEAMLESS_HANDOVER) != 0);
+    return seamless_kexec_display;
+}
+
+NvBool nvkms_seamless_kexec_quiesce_armed(void)
+{
+    return (atomic_read(&nvkms_seamless_handover_flags) &
+            NVKMS_SEAMLESS_HANDOVER) != 0;
 }
 
 static void nvidia_modeset_kexec_quiesce_set(bool enable);
@@ -2339,13 +2343,10 @@ static void __exit nvkms_exit(void)
     nvkms_proc_exit();
 
     mutex_lock(&nvkms_quiesce_mutex);
-    if (seamless_kexec_display) {
-        atomic_or(NVKMS_SEAMLESS_HANDOVER, &nvkms_seamless_handover_flags);
-    }
 
     down(&nvkms_lock);
     nvkms_initialized = false;
-    if (nvkms_seamless_kexec_display()) {
+    if (nvkms_seamless_kexec_quiesce_armed()) {
         nvKmsSeamlessKexecQuiesce(NV_TRUE);
     }
     nvKmsModuleUnload();

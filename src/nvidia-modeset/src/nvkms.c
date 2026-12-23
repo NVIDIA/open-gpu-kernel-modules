@@ -949,7 +949,7 @@ static void RevokePermissionsInternal(
 
 static void RestoreConsole(NVDevEvoPtr pDevEvo)
 {
-    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_display()) {
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
         nvEvoLatchSeamlessKexecHandover(pDevEvo);
         return;
     }
@@ -998,7 +998,7 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
 
     pDevEvo->modesetOwner = NULL;
     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
-    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_display()) {
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
         nvEvoLatchSeamlessKexecHandover(pDevEvo);
         /* Record post-ownership-release intent so disarm restores it cleanly. */
         pDevEvo->preQuiesceHandleConsoleHotplugs = TRUE;
@@ -6905,7 +6905,7 @@ void nvKmsSuspend(NvU32 gpuId)
         FOR_ALL_EVO_DEVS(pDevEvo) {
             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Suspending");
 
-            if (nvkms_seamless_kexec_display() || pDevEvo->seamlessKexecHandover) {
+            if (nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) {
                 nvEvoLatchSeamlessKexecHandover(pDevEvo);
                 nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
                             "Seamless kexec handover armed: skipping nvShutDownApiHeads on suspend");
