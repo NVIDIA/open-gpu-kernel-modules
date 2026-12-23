@@ -825,9 +825,18 @@ ClearSurfaceUsageApply(NVDevEvoPtr pDevEvo,
     const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
     NvU32 apiHead;
     const NvU32 maxApiHeads = pDevEvo->numApiHeads * pDevEvo->numSubDevices;
-    struct NvKmsFlipRequestOneHead *pFlipApiHead =
-        nvCalloc(1, sizeof(*pFlipApiHead) * maxApiHeads);
+    struct NvKmsFlipRequestOneHead *pFlipApiHead;
     NvU32 numFlipApiHeads = 0;
+
+    if (pDevEvo->seamlessKexecHandover) {
+        /*
+         * Preserve live scanout surfaces in hardware during LUO kexec unload;
+         * software-tracked flip surface refs are released in nvFreeCoreChannelEvo().
+         */
+        return;
+    }
+
+    pFlipApiHead = nvCalloc(1, sizeof(*pFlipApiHead) * maxApiHeads);
 
     if (pFlipApiHead == NULL) {
         nvAssert(!"Failed to allocate memory");
@@ -1036,24 +1045,26 @@ void nvEvoFreeClientSurfaces(NVDevEvoPtr pDevEvo,
     struct ClearSurfaceUsageCache cache = { };
     NvBool needApply = FALSE;
 
-    FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pOpenDevSurfaceHandles,
-                                        pSurfaceEvo, surfaceHandle) {
+    if (!pDevEvo->seamlessKexecHandover) {
+        FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pOpenDevSurfaceHandles,
+                                            pSurfaceEvo, surfaceHandle) {
 
-        if (nvEvoIsSurfaceOwner(pSurfaceEvo, pOpenDev, surfaceHandle)) {
-            /*
-             * If something besides the owner has an rmRefCnt reference,
-             * the surface might be in use by EVO; flip to NULL to attempt
-             * to free it.
-             */
-            if (pSurfaceEvo->rmRefCnt > 1) {
-                ClearSurfaceUsageCollect(pDevEvo, pSurfaceEvo, &cache);
-                needApply = TRUE;
+            if (nvEvoIsSurfaceOwner(pSurfaceEvo, pOpenDev, surfaceHandle)) {
+                /*
+                 * If something besides the owner has an rmRefCnt reference,
+                 * the surface might be in use by EVO; flip to NULL to attempt
+                 * to free it.
+                 */
+                if (pSurfaceEvo->rmRefCnt > 1) {
+                    ClearSurfaceUsageCollect(pDevEvo, pSurfaceEvo, &cache);
+                    needApply = TRUE;
+                }
             }
         }
-    }
 
-    if (needApply) {
-        ClearSurfaceUsageApply(pDevEvo, &cache, FALSE);
+        if (needApply) {
+            ClearSurfaceUsageApply(pDevEvo, &cache, FALSE);
+        }
     }
 
     FOR_ALL_POINTERS_IN_EVO_API_HANDLES(pOpenDevSurfaceHandles,
@@ -1099,9 +1110,10 @@ void nvEvoUnregisterSurface(NVDevEvoPtr pDevEvo,
     /*
      * If something besides the owner has an rmRefCnt reference,
      * the surface might be in use by EVO; flip to NULL to attempt
-     * to free it.
+     * to free it (unless seamless kexec handover is armed to keep
+     * live scanout intact across unload).
      */
-    if (pSurfaceEvo->rmRefCnt > 1) {
+    if (pSurfaceEvo->rmRefCnt > 1 && !pDevEvo->seamlessKexecHandover) {
         struct ClearSurfaceUsageCache cache = { };
 
         ClearSurfaceUsageCollect(pDevEvo, pSurfaceEvo, &cache);
@@ -1170,7 +1182,8 @@ void nvEvoDecrementSurfaceRefCntsWithSync(NVDevEvoPtr pDevEvo,
          * may timeout if GLS hasn't had the opportunity to release semaphores
          * with pending flips. (Bug 2050970)
          */
-        if (pSurfaceEvo->requireDisplayHardwareAccess) {
+        if (pSurfaceEvo->requireDisplayHardwareAccess &&
+            !pDevEvo->seamlessKexecHandover) {
             nvEvoClearSurfaceUsage(pDevEvo, pSurfaceEvo, skipSync);
         }
 

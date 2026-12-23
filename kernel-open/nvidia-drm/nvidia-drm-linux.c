@@ -53,6 +53,12 @@ MODULE_PARM_DESC(
 module_param_named(color_pipeline, nv_drm_color_pipeline_module_param, bool, 0444);
 #endif
 
+MODULE_PARM_DESC(
+    seamless_kexec_display,
+    "Preserve and adopt active display scanout across LUO kexec handover (0 = disable (default), 1 = enable)");
+module_param_named(seamless_kexec_display,
+                   nv_drm_seamless_kexec_display_module_param, bool, 0644);
+
 #endif /* NV_DRM_AVAILABLE */
 
 /*************************************************************************

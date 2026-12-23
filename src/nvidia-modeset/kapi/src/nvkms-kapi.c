@@ -4174,6 +4174,49 @@ done:
     nvKmsKapiFree(pCallback);
 }
 
+static NvBool GetInheritedHeadMode(
+    struct NvKmsKapiDevice *device,
+    const NvU32 head,
+    struct NvKmsKapiInheritedHeadMode *inherited)
+{
+    struct NvKmsGetInheritedHeadModeParams params = { };
+    NvBool status;
+
+    if (device == NULL || inherited == NULL) {
+        return NV_FALSE;
+    }
+
+    nvkms_memset(inherited, 0, sizeof(*inherited));
+
+    if (device->hKmsDevice == 0x0) {
+        return NV_TRUE;
+    }
+
+    params.request.deviceHandle = device->hKmsDevice;
+    params.request.dispHandle   = device->hKmsDisp;
+    params.request.head         = head;
+
+    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
+                                   NVKMS_IOCTL_GET_INHERITED_HEAD_MODE,
+                                   &params, sizeof(params));
+    if (!status) {
+        return NV_FALSE;
+    }
+
+    if (params.reply.active) {
+        inherited->active  = NV_TRUE;
+        inherited->display = nvDpyIdToNvU32(params.reply.dpyId);
+        NvKmsModeToKapi(&params.reply.mode, &inherited->mode);
+    }
+
+    return NV_TRUE;
+}
+
+static void KexecQuiesce(void)
+{
+    nvkms_seamless_kexec_quiesce();
+}
+
 
 NvBool nvKmsKapiGetFunctionsTableInternal
 (
@@ -4263,6 +4306,28 @@ NvBool nvKmsKapiGetFunctionsTableInternal
 
     funcsTable->registerVblankIntrCallback = RegisterVblankIntrCallback;
     funcsTable->unregisterVblankIntrCallback = UnregisterVblankIntrCallback;
+
+    return NV_TRUE;
+}
+
+NvBool nvKmsKapiGetSeamlessKexecFunctionsTableInternal
+(
+    struct NvKmsKapiSeamlessKexecFunctionsTable *funcsTable
+)
+{
+    if (funcsTable == NULL ||
+        funcsTable->versionString == NULL ||
+        funcsTable->abiVersion != NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION ||
+        funcsTable->tableSize != sizeof(*funcsTable)) {
+        return NV_FALSE;
+    }
+
+    if (nvkms_strcmp(funcsTable->versionString, NV_VERSION_STRING) != 0) {
+        return NV_FALSE;
+    }
+
+    funcsTable->getInheritedHeadMode = GetInheritedHeadMode;
+    funcsTable->kexecQuiesce = KexecQuiesce;
 
     return NV_TRUE;
 }

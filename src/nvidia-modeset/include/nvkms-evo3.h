@@ -92,6 +92,12 @@ static inline NvU32 nvCscCoefConvertS514(float32_t x)
     return (NvU32)(0x001ffffc & clamp_S32(y, -0x100000, 0xfffff));
 }
 
+NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
+                                  NvU32 head,
+                                  NVHwModeTimingsEvo *pHwTimings,
+                                  struct NvKmsMode *pKmsMode,
+                                  NvBool *pWindowsAligned);
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,

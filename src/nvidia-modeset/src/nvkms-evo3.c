@@ -1463,6 +1463,184 @@ void nvEvoInitWindowMappingC5(const NVDispEvoRec *pDispEvo,
     }
 }
 
+NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
+                                  NvU32 head,
+                                  NVHwModeTimingsEvo *pHwTimings,
+                                  struct NvKmsMode *pKmsMode,
+                                  NvBool *pWindowsAligned)
+{
+    const void *pCoreDma;
+    const NvU32 timeout = 100000; /* 100 ms, matching EvoInitWindowMapping3 */
+    NvU64 startTime = 0;
+    NvU32 rasterSizeRaw, rasterSyncEndRaw, rasterBlankEndRaw, rasterBlankStartRaw;
+    NvU32 pclkRaw, ctrlOrRaw, ctrlRaw, vpInRaw, vpOutRaw;
+    NvU32 hTotal, vTotal, hSyncEndVal, vSyncEndVal;
+    NvU32 hBlankEndVal, vBlankEndVal, hBlankStartVal, vBlankStartVal;
+    NvU32 hVisible, vVisible, hSyncStart, vSyncStart, hSyncEnd, vSyncEnd;
+    NvU64 pclkHz;
+    NvBool hSyncNeg, vSyncNeg, interlaced;
+    NvBool windowsAligned = TRUE;
+    NvU32 win, layer;
+
+    if (pDevEvo == NULL || pHwTimings == NULL || pKmsMode == NULL ||
+        pDevEvo->core == NULL || pDevEvo->numSubDevices == 0 ||
+        pDevEvo->pSubDevices[0] == NULL ||
+        pDevEvo->pSubDevices[0]->pCoreDma == NULL ||
+        pDevEvo->coreChannelDma.dmaArmedSize < 0x4000 ||
+        head >= pDevEvo->numHeads) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+
+    if (pDevEvo->hal->IsChannelIdle != NULL) {
+        do {
+            NvBool isIdle = FALSE;
+            if (!pDevEvo->hal->IsChannelIdle(pDevEvo, pDevEvo->core, 0, &isIdle)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                            "Seamless kexec takeover: failed querying core idle state on head %u",
+                            head);
+                return FALSE;
+            }
+            if (isIdle) {
+                break;
+            }
+            if (nvExceedsTimeoutUSec(pDevEvo, &startTime, timeout)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                            "Seamless kexec takeover: timed out waiting for core idle on head %u",
+                            head);
+                return FALSE;
+            }
+        } while (TRUE);
+    }
+
+    rasterSizeRaw       = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SIZE(head));
+    rasterSyncEndRaw    = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SYNC_END(head));
+    rasterBlankEndRaw   = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_END(head));
+    rasterBlankStartRaw = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_START(head));
+    pclkRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head));
+    ctrlOrRaw           = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head));
+    ctrlRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_CONTROL(head));
+    vpInRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_VIEWPORT_SIZE_IN(head));
+    vpOutRaw            = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_VIEWPORT_SIZE_OUT(head));
+
+    if (rasterSizeRaw == 0xFFFFFFFFU || pclkRaw == 0xFFFFFFFFU) {
+        return FALSE;
+    }
+
+    pclkHz = DRF_VAL(C37D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _HERTZ, pclkRaw);
+    if (FLD_TEST_DRF(C37D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY,
+                     _ADJ1000DIV1001, _TRUE, pclkRaw)) {
+        pclkHz = (pclkHz * 1000ULL) / 1001ULL;
+    }
+
+    hTotal         = DRF_VAL(C37D, _HEAD_SET_RASTER_SIZE, _WIDTH, rasterSizeRaw);
+    vTotal         = DRF_VAL(C37D, _HEAD_SET_RASTER_SIZE, _HEIGHT, rasterSizeRaw);
+    hSyncEndVal    = DRF_VAL(C37D, _HEAD_SET_RASTER_SYNC_END, _X, rasterSyncEndRaw);
+    vSyncEndVal    = DRF_VAL(C37D, _HEAD_SET_RASTER_SYNC_END, _Y, rasterSyncEndRaw);
+    hBlankEndVal   = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_END, _X, rasterBlankEndRaw);
+    vBlankEndVal   = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_END, _Y, rasterBlankEndRaw);
+    hBlankStartVal = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_START, _X, rasterBlankStartRaw);
+    vBlankStartVal = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_START, _Y, rasterBlankStartRaw);
+
+    if (pclkHz == 0 || hTotal == 0 || vTotal == 0 ||
+        hBlankStartVal <= hBlankEndVal || vBlankStartVal <= vBlankEndVal ||
+        (hBlankEndVal + 1U) >= hTotal || (vBlankEndVal + 1U) >= vTotal) {
+        return FALSE;
+    }
+
+    hVisible   = hBlankStartVal - hBlankEndVal;
+    vVisible   = vBlankStartVal - vBlankEndVal;
+    hSyncStart = hTotal - (hBlankEndVal + 1U);
+    vSyncStart = vTotal - (vBlankEndVal + 1U);
+    hSyncEnd   = hSyncStart + hSyncEndVal + 1U;
+    vSyncEnd   = vSyncStart + vSyncEndVal + 1U;
+
+    if (hVisible == 0 || vVisible == 0 ||
+        hSyncStart <= hVisible || hSyncEnd <= hSyncStart || hSyncEnd > hTotal ||
+        vSyncStart <= vVisible || vSyncEnd <= vSyncStart || vSyncEnd > vTotal) {
+        return FALSE;
+    }
+
+    hSyncNeg = FLD_TEST_DRF(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE,
+                            _HSYNC_POLARITY, _NEGATIVE_TRUE, ctrlOrRaw);
+    vSyncNeg = FLD_TEST_DRF(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE,
+                            _VSYNC_POLARITY, _NEGATIVE_TRUE, ctrlOrRaw);
+    interlaced = !FLD_TEST_DRF(C37D, _HEAD_SET_CONTROL,
+                               _STRUCTURE, _PROGRESSIVE, ctrlRaw);
+
+    nvkms_memset(pHwTimings, 0, sizeof(*pHwTimings));
+    pHwTimings->pixelClockHz        = (NvU32)pclkHz;
+    pHwTimings->rasterSize.x        = (NvU16)hTotal;
+    pHwTimings->rasterSize.y        = (NvU16)vTotal;
+    pHwTimings->rasterSyncEnd.x     = (NvU16)hSyncEndVal;
+    pHwTimings->rasterSyncEnd.y     = (NvU16)vSyncEndVal;
+    pHwTimings->rasterBlankEnd.x    = (NvU16)hBlankEndVal;
+    pHwTimings->rasterBlankEnd.y    = (NvU16)vBlankEndVal;
+    pHwTimings->rasterBlankStart.x  = (NvU16)hBlankStartVal;
+    pHwTimings->rasterBlankStart.y  = (NvU16)vBlankStartVal;
+    pHwTimings->hSyncPol            = hSyncNeg;
+    pHwTimings->vSyncPol            = vSyncNeg;
+    pHwTimings->viewPort.in.width   = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_IN, _WIDTH, vpInRaw);
+    pHwTimings->viewPort.in.height  = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_IN, _HEIGHT, vpInRaw);
+    pHwTimings->viewPort.out.width  = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_OUT, _WIDTH, vpOutRaw);
+    pHwTimings->viewPort.out.height = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_OUT, _HEIGHT, vpOutRaw);
+
+    if (pHwTimings->viewPort.in.width == 0 || pHwTimings->viewPort.in.height == 0) {
+        pHwTimings->viewPort.in.width  = (NvU16)hVisible;
+        pHwTimings->viewPort.in.height = (NvU16)vVisible;
+    }
+    if (pHwTimings->viewPort.out.width == 0 || pHwTimings->viewPort.out.height == 0) {
+        pHwTimings->viewPort.out.width  = (NvU16)hVisible;
+        pHwTimings->viewPort.out.height = (NvU16)vVisible;
+    }
+
+    for (layer = 0; layer < pDevEvo->head[head].numLayers &&
+                    layer < NVKMS_MAX_LAYERS_PER_HEAD; layer++) {
+        pHwTimings->viewPort.possibleUsage.layer[layer].usable = TRUE;
+        pHwTimings->viewPort.possibleUsage.layer[layer].supportedSurfaceMemoryFormats =
+            pDevEvo->caps.layerCaps[layer].supportedSurfaceMemoryFormats;
+        pHwTimings->viewPort.guaranteedUsage.layer[layer].usable = TRUE;
+        pHwTimings->viewPort.guaranteedUsage.layer[layer].supportedSurfaceMemoryFormats =
+            pDevEvo->caps.layerCaps[layer].supportedSurfaceMemoryFormats;
+    }
+
+    nvkms_memset(pKmsMode, 0, sizeof(*pKmsMode));
+    pKmsMode->timings.pixelClockHz = pclkHz;
+    pKmsMode->timings.RRx1k = (NvU32)((pclkHz * 1000ULL) /
+                                      ((NvU64)hTotal * (NvU64)vTotal));
+    pKmsMode->timings.hVisible   = (NvU16)hVisible;
+    pKmsMode->timings.hSyncStart = (NvU16)hSyncStart;
+    pKmsMode->timings.hSyncEnd   = (NvU16)hSyncEnd;
+    pKmsMode->timings.hTotal     = (NvU16)hTotal;
+    pKmsMode->timings.vVisible   = (NvU16)vVisible;
+    pKmsMode->timings.vSyncStart = (NvU16)vSyncStart;
+    pKmsMode->timings.vSyncEnd   = (NvU16)vSyncEnd;
+    pKmsMode->timings.vTotal     = (NvU16)vTotal;
+    pKmsMode->timings.interlaced = interlaced;
+    pKmsMode->timings.hSyncPos   = !hSyncNeg;
+    pKmsMode->timings.hSyncNeg   = hSyncNeg;
+    pKmsMode->timings.vSyncPos   = !vSyncNeg;
+    pKmsMode->timings.vSyncNeg   = vSyncNeg;
+    nvkms_snprintf(pKmsMode->name, sizeof(pKmsMode->name),
+                   "%ux%u", hVisible, vVisible);
+
+    for (win = 0; win < pDevEvo->numWindows; win++) {
+        NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win));
+        if (DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data) !=
+            GetWindowOwnerHead(pDevEvo, win)) {
+            windowsAligned = FALSE;
+            break;
+        }
+    }
+
+    if (pWindowsAligned != NULL) {
+        *pWindowsAligned = windowsAligned;
+    }
+
+    return TRUE;
+}
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,

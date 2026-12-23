@@ -48,6 +48,8 @@
 #endif
 
 #include <linux/dma-fence.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 
 struct nv_drm_atomic_state {
     struct NvKmsKapiRequestedModeSetConfig config;
@@ -63,12 +65,16 @@ static inline struct nv_drm_atomic_state *to_nv_atomic_state(
 nv_drm_atomic_state_base_t *
 nv_drm_atomic_state_alloc(struct drm_device *dev)
 {
+    /*
+     * sizeof(*nv_state) exceeds order-3 slab (>16 KiB) on Linux 7.4; use
+     * kvzalloc/kvfree to avoid contiguous page allocation failures.
+     */
     struct nv_drm_atomic_state *nv_state =
-            nv_drm_calloc(1, sizeof(*nv_state));
+            kvzalloc(sizeof(*nv_state), GFP_KERNEL);
 
     if (nv_state == NULL ||
         nv_drm_atomic_state_base_init(dev, &nv_state->base) < 0) {
-        nv_drm_free(nv_state);
+        kvfree(nv_state);
         return NULL;
     }
 
@@ -85,7 +91,7 @@ void nv_drm_atomic_state_free(nv_drm_atomic_state_base_t *state)
     struct nv_drm_atomic_state *nv_state =
                     to_nv_atomic_state(state);
     nv_drm_atomic_state_base_default_release(state);
-    nv_drm_free(nv_state);
+    kvfree(nv_state);
 }
 
 /**
@@ -419,6 +425,28 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
      */
     if (nv_dev->subOwnershipGranted) {
         return -EINVAL;
+    }
+
+    /*
+     * During seamless kexec unload, drm_dev_unregister() tears down internal
+     * DRM clients (such as fbdev) which invoke drm_atomic_remove_fb(). Update
+     * DRM software state and complete any events without pushing hardware
+     * plane/CRTC blanking to NVKMS.
+     */
+    if (nv_dev->seamlessKexecUnloading) {
+        if (commit) {
+            for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
+                                          new_crtc_state, i) {
+                struct nv_drm_crtc_state *nv_new_crtc_state =
+                    to_nv_crtc_state(new_crtc_state);
+                if (nv_new_crtc_state->nv_flip != NULL) {
+                    nv_new_crtc_state->nv_flip->event = new_crtc_state->event;
+                    nv_new_crtc_state->nv_flip->pending_events = 0;
+                    new_crtc_state->event = NULL;
+                }
+            }
+        }
+        return 0;
     }
 
     if (commit) {
@@ -950,6 +978,29 @@ done:
      */
 
     return 0;
+}
+
+void nv_drm_drain_pending_flips(struct nv_drm_device *nv_dev, bool wait_first)
+{
+    struct drm_crtc *crtc;
+
+    if (nv_dev == NULL || nv_dev->dev == NULL) {
+        return;
+    }
+
+    nv_drm_for_each_crtc(crtc, nv_dev->dev) {
+        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+        if (wait_first && !list_empty(&nv_crtc->flip_list)) {
+            wait_event_timeout(nv_dev->flip_event_wq,
+                               list_empty(&nv_crtc->flip_list),
+                               HZ);
+        }
+
+        while (!list_empty(&nv_crtc->flip_list)) {
+            __nv_drm_handle_flip_event(nv_crtc);
+        }
+    }
 }
 
 void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,

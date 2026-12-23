@@ -176,6 +176,9 @@ struct nv_drm_device {
     NvBool isSocDgpuDisplayNeedingWar;
     NvBool subOwnershipGranted;
     NvBool hasFramebufferConsole;
+    NvBool hasInheritedActiveHeads;
+    NvBool inSuspend;
+    NvBool seamlessKexecUnloading;
 
     struct drm_property *nv_out_fence_property;
     struct drm_property *nv_input_colorspace_property;
@@ -255,6 +258,7 @@ static inline struct nv_drm_device *to_nv_device(
 }
 
 extern const struct NvKmsKapiFunctionsTable* const nvKms;
+extern const struct NvKmsKapiSeamlessKexecFunctionsTable *nvKmsSeamless;
 
 #endif /* defined(NV_DRM_AVAILABLE) */
 

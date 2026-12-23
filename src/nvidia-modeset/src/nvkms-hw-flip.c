@@ -3307,7 +3307,12 @@ void nvPostFlip(NVDevEvoRec *pDevEvo,
         // a timer for later to check if the usage bounds can be lowered.
         SchedulePostFlipIMP(pDevEvo);
 
-        pDevEvo->skipConsoleRestore = FALSE;
+        if (!pDevEvo->seamlessKexecHandover && !nvkms_seamless_kexec_display()) {
+            pDevEvo->skipConsoleRestore = FALSE;
+        } else if (pDevEvo->seamlessKexecPreQuiesceValid) {
+            /* Keep skipConsoleRestore latched while armed, but reflect flip on disarm. */
+            pDevEvo->preQuiesceSkipConsoleRestore = FALSE;
+        }
     }
 }
 

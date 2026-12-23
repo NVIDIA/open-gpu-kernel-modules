@@ -121,6 +121,12 @@ struct NvKmsKapiDisplayMode {
     char name[NVKMS_KAPI_MODE_NAME_LEN];
 };
 
+struct NvKmsKapiInheritedHeadMode {
+    NvBool active;
+    NvKmsKapiDisplay display;
+    struct NvKmsKapiDisplayMode mode;
+};
+
 #define NVKMS_KAPI_LAYER_MAX 8
 
 #define NVKMS_KAPI_LAYER_INVALID_IDX           0xff
@@ -1698,6 +1704,32 @@ struct NvKmsKapiFunctionsTable {
         const NvU32 head,
         struct NvKmsKapiVblankIntrCallback *pCallback);
 };
+
+#define NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION 1U
+
+struct NvKmsKapiSeamlessKexecFunctionsTable {
+    NvU32 abiVersion;
+    NvU32 tableSize;
+    const char *versionString;
+
+    /*
+     * Query active mode inherited from pre-kexec hardware scanout on @head
+     * when nvidia-modeset is loaded with seamless_kexec_display=1.
+     */
+    NvBool (*getInheritedHeadMode)(
+        struct NvKmsKapiDevice *device,
+        const NvU32 head,
+        struct NvKmsKapiInheritedHeadMode *inherited);
+
+    /*
+     * Arm seamless LUO kexec display handover so subsequent teardown/suspend
+     * skips head shutdown and emits PRESERVE_HW on core/window channel free.
+     */
+    void (*kexecQuiesce)(void);
+};
+
+NvBool nvKmsKapiGetSeamlessKexecFunctionsTable(
+    struct NvKmsKapiSeamlessKexecFunctionsTable *funcsTable);
 
 /** @} */
 

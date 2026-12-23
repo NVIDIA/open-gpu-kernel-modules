@@ -33,6 +33,14 @@ static struct NvKmsKapiFunctionsTable nvKmsFuncsTable = {
 
 const struct NvKmsKapiFunctionsTable* const nvKms = &nvKmsFuncsTable;
 
+static struct NvKmsKapiSeamlessKexecFunctionsTable nvKmsSeamlessFuncsTable = {
+    .abiVersion = NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION,
+    .tableSize = sizeof(struct NvKmsKapiSeamlessKexecFunctionsTable),
+    .versionString = NV_VERSION_STRING,
+};
+
+const struct NvKmsKapiSeamlessKexecFunctionsTable *nvKmsSeamless = NULL;
+
 const struct NvKmsKapiCallbacks nv_drm_kapi_callbacks = {
     .suspendResume = nv_drm_suspend_resume,
     .remove = nv_drm_remove,
@@ -51,6 +59,22 @@ int nv_drm_init(void)
         return -EINVAL;
     }
 
+    nvKmsSeamlessFuncsTable.abiVersion = NVKMS_KAPI_SEAMLESS_KEXEC_ABI_VERSION;
+    nvKmsSeamlessFuncsTable.tableSize = sizeof(nvKmsSeamlessFuncsTable);
+    nvKmsSeamlessFuncsTable.versionString = NV_VERSION_STRING;
+    nvKmsSeamlessFuncsTable.getInheritedHeadMode = NULL;
+    nvKmsSeamlessFuncsTable.kexecQuiesce = NULL;
+
+    if (nvKmsKapiGetSeamlessKexecFunctionsTable(&nvKmsSeamlessFuncsTable)) {
+        nvKmsSeamless = &nvKmsSeamlessFuncsTable;
+    } else {
+        nvKmsSeamless = NULL;
+        NV_DRM_LOG_WARN(
+            "Seamless kexec KAPI handshake rejected (abi=%u size=%u); seamless display handover disabled",
+            nvKmsSeamlessFuncsTable.abiVersion,
+            nvKmsSeamlessFuncsTable.tableSize);
+    }
+
     nvKms->setCallbacks(&nv_drm_kapi_callbacks);
     return nv_drm_probe_devices();
 #else
@@ -63,5 +87,6 @@ void nv_drm_exit(void)
 #if defined(NV_DRM_AVAILABLE)
     nvKms->setCallbacks(NULL);
     nv_drm_remove_devices();
+    nvKmsSeamless = NULL;
 #endif
 }

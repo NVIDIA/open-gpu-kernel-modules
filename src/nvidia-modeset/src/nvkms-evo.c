@@ -36,6 +36,7 @@
 #include "nvkms-hdmi.h"
 #include "nvkms-modepool.h"
 #include "nvkms-evo.h"
+#include "nvkms-evo3.h"
 #include "nvkms-flip.h"
 #include "nvkms-hw-flip.h"
 #include "nvkms-dma.h"
@@ -5065,6 +5066,119 @@ void nvEvoPostModesetUnregisterFlipOccurredEvent(NVDispEvoRec *pDispEvo,
     }
 }
 
+static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
+{
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex;
+    NvU32 inheritedCount = 0;
+    NvBool allActiveHeadsAdopted = TRUE;
+    NvBool allWindowsAligned = TRUE;
+    NVEvoModesetUpdateState *pModesetUpdate;
+
+    /* Always reset prior inheritance state before attempting adoption. */
+    pDevEvo->seamlessKexecInherited = FALSE;
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            pDispEvo->apiHeadState[apiHead].inheritedMode.valid = FALSE;
+        }
+    }
+
+    if (!nvkms_seamless_kexec_display() || pDevEvo->displaylessHw) {
+        return;
+    }
+
+    pModesetUpdate = nvCalloc(1, sizeof(*pModesetUpdate));
+    if (pModesetUpdate == NULL) {
+        return;
+    }
+
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            NVDispApiHeadStateEvoRec *pApiHeadState =
+                &pDispEvo->apiHeadState[apiHead];
+            NVHwModeTimingsEvo hwTimings;
+            struct NvKmsMode kmsMode;
+            NvBool windowsAligned = FALSE;
+            NvU32 head;
+
+            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+                continue;
+            }
+
+            head = nvGetPrimaryHwHead(pDispEvo, apiHead);
+            if (head >= pDevEvo->numHeads ||
+                pDispEvo->headState[head].pConnectorEvo == NULL ||
+                pDispEvo->headState[head].activeRmId == 0x0) {
+                allActiveHeadsAdopted = FALSE;
+                continue;
+            }
+
+            if (!nvEvoReadArmedHeadTimings3(pDevEvo, head, &hwTimings,
+                                            &kmsMode, &windowsAligned)) {
+                allActiveHeadsAdopted = FALSE;
+                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                             "Seamless kexec takeover: head %u active in RM but ARMED timings unreadable; failing closed",
+                             head);
+                continue;
+            }
+
+            pDispEvo->headState[head].timings = hwTimings;
+            pApiHeadState->timings = hwTimings;
+            pApiHeadState->inheritedMode.valid = TRUE;
+            pApiHeadState->inheritedMode.dpyId =
+                pDispEvo->headState[head].pConnectorEvo->displayId;
+            pApiHeadState->inheritedMode.mode = kmsMode;
+
+            if (!windowsAligned) {
+                allWindowsAligned = FALSE;
+            }
+
+            nvkms_memset(pModesetUpdate, 0, sizeof(*pModesetUpdate));
+            for (NvU32 layer = 0; layer < pDevEvo->apiHead[apiHead].numLayers;
+                 layer++) {
+                nvEvoSetFlipOccurredEvent(
+                    pDispEvo, head, layer,
+                    pApiHeadState->flipOccurredEvent[layer].ref_ptr,
+                    pModesetUpdate);
+            }
+            nvEvoPreModesetRegisterFlipOccurredEvent(pDispEvo, head,
+                                                     pModesetUpdate);
+
+            inheritedCount++;
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "Seamless kexec takeover: inherited active head %u (%ux%u@%u.%03uHz, pclk=%lluHz, dpy=0x%x, windowsAligned=%u)",
+                         head,
+                         kmsMode.timings.hVisible,
+                         kmsMode.timings.vVisible,
+                         kmsMode.timings.RRx1k / 1000U,
+                         kmsMode.timings.RRx1k % 1000U,
+                         (unsigned long long)kmsMode.timings.pixelClockHz,
+                         nvDpyIdToNvU32(pApiHeadState->inheritedMode.dpyId),
+                         windowsAligned ? 1U : 0U);
+        }
+    }
+
+    nvFree(pModesetUpdate);
+
+    if (inheritedCount > 0 && allActiveHeadsAdopted && allWindowsAligned) {
+        pDevEvo->seamlessKexecInherited = TRUE;
+        pDevEvo->skipConsoleRestore = TRUE;
+    } else if (inheritedCount > 0) {
+        /*
+         * Fail closed: if any active head failed timing readout or window
+         * ownership does not match hardware, a full modeset is required before
+         * flips can execute; do not advertise inherited active modes to DRM.
+         */
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+            for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+                pDispEvo->apiHeadState[apiHead].inheritedMode.valid = FALSE;
+            }
+        }
+        nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                    "Seamless kexec takeover: incomplete head/window adoption; failing closed to normal modeset");
+    }
+}
+
 static NvBool InitApiHeadState(NVDevEvoRec *pDevEvo)
 {
     NVDispEvoRec *pDispEvo;
@@ -5282,6 +5396,8 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
                     "Failed to initialize the api heads.");
         goto failed;
     }
+
+    AdoptSeamlessInheritedHeads(pDevEvo);
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         nvRmRegisterBacklight(pDispEvo);
@@ -5567,19 +5683,25 @@ NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo)
     if (NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
                 NV0073_CTRL_SYSTEM_CAPS_CROSS_BAR_SUPPORTED)) {
 
-        /*
-         * Shutdown all heads before restoring the SOR assignments because in
-         * case of hibernate-resume the SOR, for which NVKMS is trying to
-         * restore the assignment, might be in use by the boot display setup
-         * by vbios/gop driver.
-         */
-        nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
-                           NULL /* pTestFunc, shut down all heads */,
-                           NULL /* pData */,
-                           TRUE /* doRasterLock */);
+        if ((nvkms_seamless_kexec_display() || pDevEvo->seamlessKexecHandover) &&
+            !nvAllHeadsInactive(pDevEvo)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec resume: preserving active display heads and SOR assignments");
+        } else {
+            /*
+             * Shutdown all heads before restoring the SOR assignments because in
+             * case of hibernate-resume the SOR, for which NVKMS is trying to
+             * restore the assignment, might be in use by the boot display setup
+             * by vbios/gop driver.
+             */
+            nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
+                               NULL /* pTestFunc, shut down all heads */,
+                               NULL /* pData */,
+                               TRUE /* doRasterLock */);
 
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-            RestoreSorAssignList(pDispEvo, disp[dispIndex].sorAssignList);
+            FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+                RestoreSorAssignList(pDispEvo, disp[dispIndex].sorAssignList);
+            }
         }
     }
 
@@ -5604,6 +5726,8 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
     NVDispEvoPtr pDispEvo;
     NvU32 dispIndex;
     NvU32 head;
+
+    pDevEvo->seamlessKexecInherited = FALSE;
 
     ClearApiHeadState(pDevEvo);
 
@@ -5641,6 +5765,34 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
 
     // Unmap and free the cursor controls for all heads
     nvFreeCursorEvo(pDevEvo);
+
+    /*
+     * Under seamless kexec handover, surface unregister skipped flipping
+     * active scanout layers to NULL so live display stays lit. Release the
+     * software-tracked flip surface refcounts here before clearing head layer
+     * counts and freeing pDevEvo->gpus so zero NVSurfaceEvoRec structs leak.
+     */
+    if (pDevEvo->seamlessKexecHandover && pDevEvo->gpus != NULL) {
+        NVFlipEvoHwState *pFlipState = nvCalloc(1, sizeof(*pFlipState));
+        if (pFlipState != NULL) {
+            for (NvU32 sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+                for (head = 0; head < pDevEvo->numHeads; head++) {
+                    NVEvoSubDevHeadStateRec *pSdHeadState =
+                        &pDevEvo->gpus[sd].headState[head];
+                    nvInitFlipEvoHwState(pDevEvo, sd, head, pFlipState);
+                    nvkms_memset(&pSdHeadState->cursor, 0,
+                                 sizeof(pSdHeadState->cursor));
+                    nvkms_memset(&pSdHeadState->outputLut, 0,
+                                 sizeof(pSdHeadState->outputLut));
+                    nvkms_memset(pSdHeadState->layer, 0,
+                                 sizeof(pSdHeadState->layer));
+                    nvUpdateSurfacesFlipRefCount(pDevEvo, head, pFlipState,
+                                                 FALSE /* increase */);
+                }
+            }
+            nvFree(pFlipState);
+        }
+    }
 
     // TODO: Unregister all surfaces registered with this device.
 
@@ -8789,12 +8941,18 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
     FreeDIFRState(pDevEvo);
 
     if (pDevEvo->pNvKmsOpenDev != NULL) {
-        /*
-         * DP-MST allows to attach more than one heads/stream to single DP
-         * connector, and there is no way to convey that DP-MST configuration to
-         * next driver load; therefore disallow DP-MST.
-         */
-        nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        if (nvkms_seamless_kexec_display() || pDevEvo->seamlessKexecHandover) {
+            nvEvoLatchSeamlessKexecHandover(pDevEvo);
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec handover armed: skipping console restore/head shutdown on device free");
+        } else {
+            /*
+             * DP-MST allows to attach more than one heads/stream to single DP
+             * connector, and there is no way to convey that DP-MST configuration to
+             * next driver load; therefore disallow DP-MST.
+             */
+            nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        }
 
         nvEvoUnregisterSurface(pDevEvo, pDevEvo->pNvKmsOpenDev,
                                pDevEvo->fbConsoleSurfaceHandle,

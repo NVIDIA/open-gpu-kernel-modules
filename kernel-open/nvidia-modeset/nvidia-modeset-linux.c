@@ -142,6 +142,56 @@ MODULE_PARM_DESC(debug, "Enable debug logging");
 static int debug = 0;
 module_param_named(debug, debug, int, 0644);
 
+MODULE_PARM_DESC(seamless_kexec_display,
+                 "Preserve active display scanout across LUO kexec handover (0 = disabled (default), 1 = enabled)");
+static bool seamless_kexec_display = false;
+module_param_named(seamless_kexec_display, seamless_kexec_display, bool, 0644);
+
+static atomic_t nvkms_seamless_handover_flags = ATOMIC_INIT(0);
+static DEFINE_MUTEX(nvkms_quiesce_mutex);
+static bool nvkms_initialized = false;
+
+NvBool nvkms_seamless_kexec_display(void)
+{
+    return seamless_kexec_display ||
+           ((atomic_read(&nvkms_seamless_handover_flags) &
+             NVKMS_SEAMLESS_HANDOVER) != 0);
+}
+
+static void nvidia_modeset_kexec_quiesce_set(bool enable);
+
+static int nvkms_seamless_quiesce_param_set(const char *val,
+                                            const struct kernel_param *kp)
+{
+    bool enable = false;
+    int ret = kstrtobool(val, &enable);
+
+    if (ret != 0) {
+        return ret;
+    }
+
+    nvidia_modeset_kexec_quiesce_set(enable);
+
+    return 0;
+}
+
+static int nvkms_seamless_quiesce_param_get(char *buffer,
+                                            const struct kernel_param *kp)
+{
+    bool armed = (atomic_read(&nvkms_seamless_handover_flags) &
+                  NVKMS_SEAMLESS_HANDOVER) != 0;
+    return sysfs_emit(buffer, "%c\n", armed ? 'Y' : 'N');
+}
+
+static const struct kernel_param_ops nvkms_seamless_quiesce_ops = {
+    .set = nvkms_seamless_quiesce_param_set,
+    .get = nvkms_seamless_quiesce_param_get,
+};
+
+MODULE_PARM_DESC(seamless_kexec_quiesce,
+                 "Arm seamless kexec display quiesce (write 1 before LUO kexec rmmod)");
+module_param_cb(seamless_kexec_quiesce, &nvkms_seamless_quiesce_ops, NULL, 0644);
+
 #if IS_ENABLED(CONFIG_EXTCON_DISP_CABLE_STATE)
 /*
  * Extcon reporting for HDMI video and audio state.
@@ -860,6 +910,35 @@ nvkms_event_queue_changed(nvkms_per_open_handle_t *pOpenKernel,
 
             break;
     }
+}
+
+static void nvidia_modeset_kexec_quiesce_set(bool enable)
+{
+    mutex_lock(&nvkms_quiesce_mutex);
+
+    if (enable) {
+        atomic_or(NVKMS_SEAMLESS_HANDOVER, &nvkms_seamless_handover_flags);
+    } else {
+        atomic_andnot(NVKMS_SEAMLESS_HANDOVER, &nvkms_seamless_handover_flags);
+    }
+
+    /*
+     * Linux parses module parameters before nvkms_init() runs sema_init()
+     * on nvkms_lock. Only propagate into NVKMS devices while initialized;
+     * early boot/load settings are applied at the end of nvkms_init().
+     */
+    if (nvkms_initialized) {
+        down(&nvkms_lock);
+        nvKmsSeamlessKexecQuiesce(enable ? NV_TRUE : NV_FALSE);
+        up(&nvkms_lock);
+    }
+
+    mutex_unlock(&nvkms_quiesce_mutex);
+}
+
+void nvkms_seamless_kexec_quiesce(void)
+{
+    nvidia_modeset_kexec_quiesce_set(true);
 }
 
 static void nvkms_suspend(NvU32 gpuId)
@@ -1937,6 +2016,15 @@ NvBool nvKmsKapiGetFunctionsTable
 }
 EXPORT_SYMBOL(nvKmsKapiGetFunctionsTable);
 
+NvBool nvKmsKapiGetSeamlessKexecFunctionsTable
+(
+    struct NvKmsKapiSeamlessKexecFunctionsTable *funcsTable
+)
+{
+    return nvKmsKapiGetSeamlessKexecFunctionsTableInternal(funcsTable);
+}
+EXPORT_SYMBOL(nvKmsKapiGetSeamlessKexecFunctionsTable);
+
 NvU32 nvKmsKapiF16ToF32(NvU16 a)
 {
     return nvKmsKapiF16ToF32Internal(a);
@@ -2204,16 +2292,24 @@ static int __init nvkms_init(void)
         goto fail_register_chrdev;
     }
 
+    mutex_lock(&nvkms_quiesce_mutex);
     down(&nvkms_lock);
     if (!nvKmsModuleLoad()) {
         ret = -ENOMEM;
     }
     if (ret != 0) {
         up(&nvkms_lock);
+        mutex_unlock(&nvkms_quiesce_mutex);
         goto fail_module_load;
     }
     nvkms_read_config_file_locked();
+    nvkms_initialized = true;
+    if ((atomic_read(&nvkms_seamless_handover_flags) &
+         NVKMS_SEAMLESS_HANDOVER) != 0) {
+        nvKmsSeamlessKexecQuiesce(NV_TRUE);
+    }
     up(&nvkms_lock);
+    mutex_unlock(&nvkms_quiesce_mutex);
 
     nvkms_proc_init();
 
@@ -2242,9 +2338,19 @@ static void __exit nvkms_exit(void)
 
     nvkms_proc_exit();
 
+    mutex_lock(&nvkms_quiesce_mutex);
+    if (seamless_kexec_display) {
+        atomic_or(NVKMS_SEAMLESS_HANDOVER, &nvkms_seamless_handover_flags);
+    }
+
     down(&nvkms_lock);
+    nvkms_initialized = false;
+    if (nvkms_seamless_kexec_display()) {
+        nvKmsSeamlessKexecQuiesce(NV_TRUE);
+    }
     nvKmsModuleUnload();
     up(&nvkms_lock);
+    mutex_unlock(&nvkms_quiesce_mutex);
 
     /*
      * At this point, any pending tasks should be marked canceled, but

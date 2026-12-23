@@ -575,7 +575,7 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
      * The NVKMS client should do modeset before initiating
      * NVKMS_IOCTL_FLIP requests.
      */
-    if (pDevEvo->coreInitMethodsPending) {
+    if (pDevEvo->coreInitMethodsPending && !pDevEvo->seamlessKexecInherited) {
         if (reply) {
             reply->flipResult = result;
         }
@@ -701,6 +701,15 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
      * hardware and software state.  We must not fail beyond this
      * point.
      */
+    if (pDevEvo->coreInitMethodsPending && pDevEvo->seamlessKexecInherited) {
+        NVEvoUpdateState coreUpdate = { };
+        pDevEvo->coreInitMethodsPending = FALSE;
+        nvUpdateUpdateState(pDevEvo, &coreUpdate, pDevEvo->core);
+        nvEvoUpdateAndKickOff(pDevEvo->pDispEvo[0], TRUE /* sync */,
+                              &coreUpdate, TRUE /* releaseElv */);
+        nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                    "Seamless kexec takeover: flushed pending core init methods without modeset");
+    }
 
     ret = TRUE;
     result = NV_KMS_FLIP_RESULT_SUCCESS;

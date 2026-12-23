@@ -943,7 +943,9 @@ void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector)
         return;
     }
 
-    if (pDevEvo->skipConsoleRestore && pNVDpLibConnector->headMask != 0) {
+    if (!pDevEvo->seamlessKexecHandover &&
+        pDevEvo->skipConsoleRestore &&
+        pNVDpLibConnector->headMask != 0) {
         /* Clear vbios DisplayPort RAD scratch registers, see bug 200471345 */
 
         nvAssert(nvPopCount32(pNVDpLibConnector->headMask) == 1);

@@ -379,6 +379,11 @@ void nv_drm_enumerate_crtcs_and_planes(
     struct nv_drm_device *nv_dev,
     const struct NvKmsKapiDeviceResourcesInfo *pResInfo);
 
+void nv_drm_adopt_inherited_modes(struct nv_drm_device *nv_dev);
+void nv_drm_crtc_disable_vblanks_for_unload(struct nv_drm_device *nv_dev);
+void nv_drm_crtc_unregister_vblanks_sync(struct nv_drm_device *nv_dev);
+void nv_drm_detach_states_for_seamless_unload(struct nv_drm_device *nv_dev);
+
 int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
                                 void *data, struct drm_file *filep);
 
