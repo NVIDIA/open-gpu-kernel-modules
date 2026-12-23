@@ -92,10 +92,24 @@ static inline NvU32 nvCscCoefConvertS514(float32_t x)
     return (NvU32)(0x001ffffc & clamp_S32(y, -0x100000, 0xfffff));
 }
 
+NvBool nvEvoFindArmedSorForHead3(NVDevEvoPtr pDevEvo,
+                                 NvU32 head,
+                                 NvU32 *pSorIndex,
+                                 enum nvKmsTimingsProtocol *pProtocol);
+
+NVEvoMergeMode nvEvoReadArmedHeadMergeMode3(NVDevEvoPtr pDevEvo,
+                                            NvU32 head);
+
+void nvEvoPopulateInheritedMergeHeadControl3(NVDevEvoPtr pDevEvo,
+                                             NvU32 sd,
+                                             NvU32 primaryHead,
+                                             NvU32 secondaryHead);
+
 NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
                                   NvU32 head,
                                   NVHwModeTimingsEvo *pHwTimings,
                                   struct NvKmsMode *pKmsMode,
+                                  enum nvKmsPixelDepth *pPixelDepth,
                                   NvBool *pWindowsAligned);
 
 NvBool nvComputeMinFrameIdle(

@@ -35,6 +35,7 @@
 #include "nvkms-evo.h"
 #include "nvkms-dma.h"
 #include "nvkms-utils.h"
+#include "nvkms-evo3.h"
 #include "nvkms-private.h"
 #include "nvkms-modeset.h"
 #include "nvkms-surface.h"
@@ -1265,6 +1266,8 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
         return;
     }
 
+    NvU32 ownerSor = NV_INVALID_OR;
+
     if (NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
             NV0073_CTRL_SYSTEM_CAPS_CROSS_BAR_SUPPORTED)) {
 
@@ -1279,13 +1282,29 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
             pDispEvo->vbiosDpyConfig[head] = nvEmptyDpyIdList();
             return;
         } else {
-            // Track the SOR assignment for this connector.  See the comment in
-            // nvRmGetConnectorORInfo() for why this is deferred until now.
-            nvAssert(pConnectorEvo->or.primary == NV_INVALID_OR);
-            pConnectorEvo->or.primary = params.index;
+            // Track the SOR assignment for this connector. In 2Heads1OR merge
+            // mode inherited across seamless kexec, both heads share the same
+            // root connector while the secondary head drives a secondary SOR
+            // recorded in ARMED NVC37D_SOR_SET_CONTROL(sor).
+            NvU32 hwSor = NV_INVALID_OR;
+            if (pConnectorEvo->or.primary == NV_INVALID_OR) {
+                pConnectorEvo->or.primary = params.index;
+            }
+            if (nvEvoFindArmedSorForHead3(pDevEvo, head, &hwSor, NULL) &&
+                hwSor < ARRAY_LEN(pConnectorEvo->or.ownerHeadMask)) {
+                ownerSor = hwSor;
+                if (ownerSor != pConnectorEvo->or.primary) {
+                    pConnectorEvo->or.secondaryMask |= NVBIT(ownerSor);
+                }
+            } else {
+                ownerSor = params.index;
+            }
         }
+    } else {
+        ownerSor = params.index;
     }
     nvAssert(pConnectorEvo->or.primary == params.index);
+    nvAssert(ownerSor < ARRAY_LEN(pConnectorEvo->or.ownerHeadMask));
 
     pHeadState = &pDispEvo->headState[head];
 
@@ -1294,8 +1313,8 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
     pHeadState->pConnectorEvo = pConnectorEvo;
     pHeadState->activeRmId = nvDpyIdToNvU32(displayId);
 
-    // Track the assigned head.
-    pConnectorEvo->or.ownerHeadMask[params.index] |= NVBIT(head);
+    // Track the assigned head on the actual SOR driving it.
+    pConnectorEvo->or.ownerHeadMask[ownerSor] |= NVBIT(head);
 
     nvEvoStateStartNoLock(&pDispEvo->pDevEvo->gpus[pDispEvo->displayOwner]);
 }
