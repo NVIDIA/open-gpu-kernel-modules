@@ -1038,13 +1038,6 @@ static int nv_drm_dev_load(struct drm_device *dev)
     return 0;
 }
 
-static inline bool nv_drm_seamless_kexec_quiesce_armed(void)
-{
-    return nvKmsSeamless != NULL &&
-           nvKmsSeamless->isKexecQuiesceArmed != NULL &&
-           nvKmsSeamless->isKexecQuiesceArmed();
-}
-
 static void nv_drm_arm_seamless_kexec_unload(struct nv_drm_device *nv_dev)
 {
     if (!nv_drm_seamless_kexec_quiesce_armed() || nv_dev == NULL) {

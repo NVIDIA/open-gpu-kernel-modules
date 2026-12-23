@@ -428,12 +428,12 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
     }
 
     /*
-     * During seamless kexec unload, drm_dev_unregister() tears down internal
-     * DRM clients (such as fbdev) which invoke drm_atomic_remove_fb(). Update
-     * DRM software state and complete any events without pushing hardware
-     * plane/CRTC blanking to NVKMS.
+     * During seamless kexec quiesce/unload, compositor shutdown (~CDRMBackend),
+     * drm_atomic_remove_fb(), and internal DRM client teardown must not push
+     * hardware plane/CRTC blanking to NVKMS. Update DRM software state and
+     * complete any events while preserving live hardware scanout.
      */
-    if (nv_dev->seamlessKexecUnloading) {
+    if (nv_dev->seamlessKexecUnloading || nv_drm_seamless_kexec_quiesce_armed()) {
         if (commit) {
             for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
                                           new_crtc_state, i) {

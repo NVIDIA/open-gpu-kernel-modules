@@ -260,6 +260,13 @@ static inline struct nv_drm_device *to_nv_device(
 extern const struct NvKmsKapiFunctionsTable* const nvKms;
 extern const struct NvKmsKapiSeamlessKexecFunctionsTable *nvKmsSeamless;
 
+static inline bool nv_drm_seamless_kexec_quiesce_armed(void)
+{
+    return nvKmsSeamless != NULL &&
+           nvKmsSeamless->isKexecQuiesceArmed != NULL &&
+           nvKmsSeamless->isKexecQuiesceArmed();
+}
+
 #endif /* defined(NV_DRM_AVAILABLE) */
 
 #endif /* __NVIDIA_DRM_PRIV_H__ */
