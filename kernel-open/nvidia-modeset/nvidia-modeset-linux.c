@@ -132,6 +132,16 @@ MODULE_PARM_DESC(enhanced_pcon_support,
 static bool enhanced_pcon_support = false;
 module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
 
+MODULE_PARM_DESC(enable_panel_replay,
+                 "Experimental: enable Panel Replay on internal eDP panels");
+static bool enable_panel_replay = false;
+module_param_named(enable_panel_replay, enable_panel_replay, bool, 0444);
+
+MODULE_PARM_DESC(enable_psr,
+                 "Experimental: enable PSR on internal eDP panels");
+static bool enable_psr = false;
+module_param_named(enable_psr, enable_psr, bool, 0444);
+
 /* Fail allocating the RM core channel for NVKMS using the i-th method (see
  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
 MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
@@ -295,6 +305,16 @@ NvBool nvkms_opportunistic_flip_sync(void)
 NvBool nvkms_debug_logging(void)
 {
     return debug != 0;
+}
+
+NvBool nvkms_enable_panel_replay(void)
+{
+    return enable_panel_replay;
+}
+
+NvBool nvkms_enable_psr(void)
+{
+    return enable_psr;
 }
 
 NvBool nvkms_kernel_supports_syncpts(void)
