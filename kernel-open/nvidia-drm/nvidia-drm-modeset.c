@@ -540,7 +540,14 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
 
     if (commit && nv_dev->hasInheritedActiveHeads) {
         for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
-            if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
+            const struct NvKmsKapiHeadRequestedConfig *req =
+                &to_nv_crtc_state(new_crtc_state)->req_config;
+            if (drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+                req->flags.modeChanged ||
+                req->flags.activeChanged ||
+                req->flags.displaysChanged ||
+                req->flags.colorFormatChanged ||
+                req->flags.colorBpcChanged) {
                 nv_dev->hasInheritedActiveHeads = NV_FALSE;
                 break;
             }
@@ -607,9 +614,16 @@ int nv_drm_atomic_check(struct drm_device *dev,
      * modesetOwnerOrSubOwnerChanged=TRUE and shuts down any head omitted
      * from requestedHeadsBitMask. Include all other active inherited CRTCs
      * so NVKMS keeps them lit in sync with DRM's adopted CRTC state.
+     *
+     * Note: drm_atomic_helper_check() has not run yet, so mode_changed /
+     * active_changed / connectors_changed are still false; compare against
+     * crtc->state and old connector state directly.
      */
     if (nv_dev->hasInheritedActiveHeads && state->allow_modeset) {
         bool any_modeset = false;
+        struct drm_connector *connector;
+        struct drm_connector_state *connector_state;
+        int k;
 
         for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
             if (crtc_state->mode_changed ||
@@ -617,9 +631,30 @@ int nv_drm_atomic_check(struct drm_device *dev,
                 crtc_state->connectors_changed ||
                 (crtc->state != NULL &&
                  (crtc_state->active != crtc->state->active ||
-                  crtc_state->connector_mask != crtc->state->connector_mask))) {
+                  crtc_state->enable != crtc->state->enable ||
+                  crtc_state->connector_mask != crtc->state->connector_mask ||
+                  !drm_mode_equal(&crtc->state->mode, &crtc_state->mode)))) {
                 any_modeset = true;
                 break;
+            }
+        }
+
+        if (!any_modeset) {
+            for_each_new_connector_in_state(state, connector, connector_state, k) {
+                struct drm_connector_state *old_connector_state =
+                    drm_atomic_get_old_connector_state(state, connector);
+                if (old_connector_state == NULL) {
+                    continue;
+                }
+                if (old_connector_state->crtc != connector_state->crtc ||
+                    old_connector_state->link_status != connector_state->link_status ||
+                    to_nv_drm_connector_state(old_connector_state)->color_format !=
+                        to_nv_drm_connector_state(connector_state)->color_format ||
+                    to_nv_drm_connector_state(old_connector_state)->output_bpc !=
+                        to_nv_drm_connector_state(connector_state)->output_bpc) {
+                    any_modeset = true;
+                    break;
+                }
             }
         }
 

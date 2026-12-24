@@ -1765,7 +1765,7 @@ NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
     NvBool hSyncNeg, vSyncNeg, interlaced;
     NvBool windowsAligned = TRUE;
     enum nvKmsTimingsProtocol sorProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
-    NvU32 win, layer;
+    NvU32 win;
 
     if (pHwTimings == NULL || pKmsMode == NULL ||
         pDevEvo == NULL || head >= pDevEvo->numHeads ||
@@ -1859,15 +1859,8 @@ NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
         pHwTimings->viewPort.out.height = (NvU16)vVisible;
     }
 
-    for (layer = 0; layer < pDevEvo->head[head].numLayers &&
-                    layer < NVKMS_MAX_LAYERS_PER_HEAD; layer++) {
-        pHwTimings->viewPort.possibleUsage.layer[layer].usable = TRUE;
-        pHwTimings->viewPort.possibleUsage.layer[layer].supportedSurfaceMemoryFormats =
-            pDevEvo->caps.layerCaps[layer].supportedSurfaceMemoryFormats;
-        pHwTimings->viewPort.guaranteedUsage.layer[layer].usable = TRUE;
-        pHwTimings->viewPort.guaranteedUsage.layer[layer].supportedSurfaceMemoryFormats =
-            pDevEvo->caps.layerCaps[layer].supportedSurfaceMemoryFormats;
-    }
+    /* Usage bounds (formats + scaler taps/downscale factors) are assigned by
+     * nvAssignDefaultUsageBounds() in AdoptSeamlessInheritedHeads(). */
 
     if (pPixelDepth != NULL) {
         *pPixelDepth = DecodePixelDepth3(ctrlOrRaw);

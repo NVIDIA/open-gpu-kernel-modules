@@ -5260,6 +5260,7 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
     NvBool allActiveHeadsAdopted = TRUE;
     NvBool allWindowsAligned = TRUE;
     NVEvoModesetUpdateState *pModesetUpdate;
+    static const struct NvKmsModeValidationParams defaultValidationParams = { };
 
     /* Always reset prior inheritance state before attempting adoption. */
     pDevEvo->seamlessKexecInherited = FALSE;
@@ -5326,6 +5327,8 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                     continue;
                 }
 
+                nvAssignDefaultUsageBounds(pDispEvo, &hwTimings.viewPort,
+                                           &defaultValidationParams);
                 pDispEvo->headState[primaryHead].timings = hwTimings;
                 pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
                 pApiHeadState->timings = hwTimings;
@@ -5363,6 +5366,12 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                 }
 
                 windowsAligned = windowsAligned && secWindowsAligned;
+                nvAssignDefaultUsageBounds(pDispEvo, &hwTimings.viewPort,
+                                           &defaultValidationParams);
+                nvAssignDefaultUsageBounds(pDispEvo, &secTimings.viewPort,
+                                           &defaultValidationParams);
+                nvAssignDefaultUsageBounds(pDispEvo, &combinedHw.viewPort,
+                                           &defaultValidationParams);
                 pDispEvo->headState[primaryHead].timings = hwTimings;
                 pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
                 pDispEvo->headState[secondaryHead].timings = secTimings;
