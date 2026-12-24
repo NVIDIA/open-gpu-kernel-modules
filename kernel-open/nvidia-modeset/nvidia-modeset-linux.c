@@ -1294,7 +1294,34 @@ struct nvkms_backlight_device {
     void *drv_priv;
 
     struct backlight_device * dev;
+
+    /*
+     * Set before the backlight device is unregistered, to tell the backlight
+     * callbacks to stop waiting for nvkms_lock.
+     */
+    NvBool unregistering;
 };
+
+/*
+ * The backlight core calls the callbacks below with bd->ops_lock held, and
+ * backlight_device_unregister() acquires bd->ops_lock. NVKMS unregisters the
+ * backlight device with nvkms_lock held, so waiting unconditionally for
+ * nvkms_lock in the callbacks can deadlock. Wait in short intervals instead,
+ * and give up if the device is being unregistered.
+ */
+static int nvkms_backlight_lock(struct nvkms_backlight_device *nvkms_bd)
+{
+    while (down_timeout(&nvkms_lock, msecs_to_jiffies(50)) != 0) {
+        if (READ_ONCE(nvkms_bd->unregistering)) {
+            return -ENODEV;
+        }
+        if (signal_pending(current)) {
+            return -EINTR;
+        }
+    }
+
+    return 0;
+}
 
 static int nvkms_update_backlight_status(struct backlight_device *bd)
 {
@@ -1302,7 +1329,7 @@ static int nvkms_update_backlight_status(struct backlight_device *bd)
     NvBool status;
     int ret;
 
-    ret = down_interruptible(&nvkms_lock);
+    ret = nvkms_backlight_lock(nvkms_bd);
 
     if (ret != 0) {
         return ret;
@@ -1323,7 +1350,7 @@ static int nvkms_get_backlight_brightness(struct backlight_device *bd)
     NvBool status;
     int ret;
 
-    ret = down_interruptible(&nvkms_lock);
+    ret = nvkms_backlight_lock(nvkms_bd);
 
     if (ret != 0) {
         return ret;
@@ -1422,6 +1449,7 @@ void nvkms_unregister_backlight(struct nvkms_backlight_device *nvkms_bd)
 {
 #if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
     if (nvkms_bd->dev) {
+        WRITE_ONCE(nvkms_bd->unregistering, NV_TRUE);
         backlight_device_unregister(nvkms_bd->dev);
     }
 
