@@ -998,8 +998,35 @@ void nvEvoSetDpVscSdp(NVDispEvoPtr pDispEvo,
 
     if (pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_A ||
         pTimings->protocol == NVKMS_PROTOCOL_SOR_DP_B) {
+        const NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
+        NVDPLibConnectorPtr pDpLibConnector =
+            (pConnectorEvo != NULL) ? pConnectorEvo->pDpLibConnector : NULL;
         DPSDP_DP_VSC_SDP_DESCRIPTOR sdp = { };
+
         nvConstructDpVscSdp(pInfoFrame, pDpyColor, &sdp);
+        if (nvkms_enable_panel_replay() &&
+            nvDPIsPanelReplaySupported(pDpLibConnector)) {
+            const NvU16 width = nvEvoVisibleWidth(pTimings);
+            const NvU16 height = nvEvoVisibleHeight(pTimings);
+
+            sdp.hb.revisionNumber = SDP_VSC_REVNUM_STEREO_PR;
+            sdp.hb.numValidDataBytes = SDP_VSC_VALID_DATA_BYTES_PR;
+            sdp.dataSize = SDP_VSC_VALID_DATA_BYTES_PR;
+            sdp.db.psrState = 1;    /* PR_STATE */
+            sdp.db.psrSuValid = 1;  /* SU_COORDINATES_VALID */
+            sdp.db.db8 = 0;
+            sdp.db.db9 = 0;
+            sdp.db.db10 = width & 0xff;
+            sdp.db.db11 = width >> 8;
+            sdp.db.db12 = 0;
+            sdp.db.db13 = 0;
+            sdp.db.db14 = height & 0xff;
+            sdp.db.db15 = height >> 8;
+        } else if (nvkms_enable_psr() &&
+                   nvDPIsPsrSupported(pDpLibConnector)) {
+            sdp.db.psrState = 1;
+            sdp.db.psrUpdateRfb = 1;
+        }
         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, &sdp, updateState);
     } else {
         pDevEvo->hal->SetDpVscSdp(pDispEvo, head, NULL /* pVscSdp */,

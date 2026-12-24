@@ -845,6 +845,93 @@ static void DPDetachEndOneHead(NVDPLibConnectorPtr pDpLibConnector, const NvU32 
     pDpLibConnector->headMask &= ~NVBIT(head);
 }
 
+static void nvDPConfigurePsrPr(NVDPLibConnectorPtr pDpLibConnector,
+                               NvBool enable)
+{
+    const NVConnectorEvoRec *pConnectorEvo;
+    const NVDispEvoRec *pDispEvo;
+    DisplayPort::Connector *connector;
+
+    if (pDpLibConnector == NULL) {
+        return;
+    }
+    pConnectorEvo = pDpLibConnector->pConnectorEvo;
+    if (!nvConnectorIsInternal(pConnectorEvo)) {
+        return;
+    }
+    pDispEvo = pConnectorEvo->pDispEvo;
+    connector = pDpLibConnector->connector;
+    if (connector == NULL) {
+        return;
+    }
+
+    for (DisplayPort::Device *dev = NULL;
+         (dev = connector->enumDevices(dev)) != NULL; ) {
+        bool prEnabled = false;
+
+        if (nvkms_enable_panel_replay() &&
+            dev->isPanelReplaySupported()) {
+            panelReplayConfig prcfg = { };
+            DisplayPort::LinkConfiguration linkConfig =
+                connector->getActiveLinkConfig();
+
+            if (enable && !linkConfig.bEnableFEC) {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                             "DP: Panel Replay requires FEC; not enabling");
+            } else {
+                prcfg.enablePanelReplay = enable ? true : false;
+                if (enable) {
+                    prcfg.bEnableCrcWithPr = true;
+                    prcfg.bHpdOnSdpUncorrectableError = true;
+                    prcfg.bHpdOnRfbStorageErrors = true;
+                    prcfg.bHpdOnRfbActiveFrameCrcError = true;
+                    prcfg.bEnableSelectiveUpdate =
+                        dev->isSelectiveUpdateSupported();
+                    prcfg.bSuRegionEarlyTpEnable =
+                        dev->isEarlyRegionTpSupported();
+                }
+                if (dev->setPanelReplayConfig(prcfg)) {
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                                 "DP: %s Panel Replay on internal panel",
+                                 enable ? "enabled" : "disabled");
+                    prEnabled = enable;
+                } else {
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                                 "DP: failed to %s Panel Replay",
+                                 enable ? "enable" : "disable");
+                }
+            }
+        }
+
+        if (nvkms_enable_psr() && !prEnabled) {
+            vesaPsrSinkCaps psrCaps = { };
+            vesaPsrConfig psrcfg = { };
+
+            connector->readPsrCapabilities(&psrCaps);
+            if (enable && psrCaps.psrVersion == 0) {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                             "DP: PSR not advertised by internal panel");
+                continue;
+            }
+            if (enable) {
+                psrcfg.psrCfgEnable = 1;
+                psrcfg.srcTxEnabledInPsrActive = 1;
+                psrcfg.enablePsr2 = (psrCaps.psrVersion >= 2) ? 1 : 0;
+                psrcfg.enableHpdIrqOnCrcMismatch = 1;
+            }
+            if (connector->updatePsrConfiguration(psrcfg)) {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                             "DP: %s PSR on internal panel",
+                             enable ? "enabled" : "disabled");
+            } else {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                             "DP: failed to %s PSR",
+                             enable ? "enable" : "disable");
+            }
+        }
+    }
+}
+
 /*
  * Handles DP stream programming requires to be done before committing MODESET
  * update. The function should be called for each of affected(change in
@@ -882,6 +969,69 @@ void nvDPPreSetMode(NVDPLibConnectorPtr pDpLibConnector,
     }
 
     connector->dpPreModeset(preModesetParams);
+
+    if ((newHeadMask & ~oldHeadMask) != 0x0) {
+        nvDPConfigurePsrPr(pDpLibConnector, TRUE);
+    } else if ((oldHeadMask & ~newHeadMask) != 0x0) {
+        nvDPConfigurePsrPr(pDpLibConnector, FALSE);
+    }
+}
+
+
+void nvDPEnablePsrPr(NVDPLibConnectorPtr pDpLibConnector)
+{
+    nvDPConfigurePsrPr(pDpLibConnector, TRUE);
+}
+
+void nvDPDisablePsrPr(NVDPLibConnectorPtr pDpLibConnector)
+{
+    nvDPConfigurePsrPr(pDpLibConnector, FALSE);
+}
+
+NvBool nvDPIsPanelReplaySupported(NVDPLibConnectorPtr pDpLibConnector)
+{
+    const NVConnectorEvoRec *pConnectorEvo;
+    DisplayPort::Connector *connector;
+
+    if (pDpLibConnector == NULL) {
+        return FALSE;
+    }
+    pConnectorEvo = pDpLibConnector->pConnectorEvo;
+    if (!nvConnectorIsInternal(pConnectorEvo)) {
+        return FALSE;
+    }
+    connector = pDpLibConnector->connector;
+    if (connector == NULL) {
+        return FALSE;
+    }
+    for (DisplayPort::Device *dev = NULL;
+         (dev = connector->enumDevices(dev)) != NULL; ) {
+        if (dev->isPanelReplaySupported()) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+NvBool nvDPIsPsrSupported(NVDPLibConnectorPtr pDpLibConnector)
+{
+    const NVConnectorEvoRec *pConnectorEvo;
+    DisplayPort::Connector *connector;
+    vesaPsrSinkCaps psrCaps = { };
+
+    if (pDpLibConnector == NULL) {
+        return FALSE;
+    }
+    pConnectorEvo = pDpLibConnector->pConnectorEvo;
+    if (!nvConnectorIsInternal(pConnectorEvo)) {
+        return FALSE;
+    }
+    connector = pDpLibConnector->connector;
+    if (connector == NULL) {
+        return FALSE;
+    }
+    connector->readPsrCapabilities(&psrCaps);
+    return (psrCaps.psrVersion != 0) ? TRUE : FALSE;
 }
 
 /*
@@ -930,6 +1080,7 @@ void nvDPPostSetMode(NVDPLibConnectorPtr pDpLibConnector,
             }
         }
     }
+
 }
 
 void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector)

@@ -73,6 +73,11 @@ void nvDPPreSetMode(NVDPLibConnectorPtr pDpLibConnector,
 void nvDPPostSetMode(NVDPLibConnectorPtr pDpLibConnector,
                      const NVEvoModesetUpdateState *pModesetUpdateState);
 
+void nvDPEnablePsrPr(NVDPLibConnectorPtr pDpLibConnector);
+void nvDPDisablePsrPr(NVDPLibConnectorPtr pDpLibConnector);
+NvBool nvDPIsPanelReplaySupported(NVDPLibConnectorPtr pDpLibConnector);
+NvBool nvDPIsPsrSupported(NVDPLibConnectorPtr pDpLibConnector);
+
 void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector);
 
 NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged);

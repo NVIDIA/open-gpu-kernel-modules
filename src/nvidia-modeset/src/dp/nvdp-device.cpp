@@ -22,6 +22,7 @@
  */
 
 #include "dp/nvdp-device.h"
+#include "dp/nvdp-connector.h"
 #include "nvdp-connector-event-sink.hpp"
 #include "dp/nvdp-connector-event-sink.h"
 
@@ -45,7 +46,13 @@ void nvDPDeviceSetPowerState(NVDpyEvoPtr pDpyEvo, NvBool on)
     DisplayPort::Device *device = pDpyEvo->dp.pDpLibDevice->device;
 
     nvRMSyncEvoChannel(pDevEvo, pDevEvo->core, __LINE__);
+    if (!on && pDpyEvo->pConnectorEvo->pDpLibConnector != NULL) {
+        nvDPDisablePsrPr(pDpyEvo->pConnectorEvo->pDpLibConnector);
+    }
     device->setPanelPowerParams(on, on);
+    if (on && pDpyEvo->pConnectorEvo->pDpLibConnector != NULL) {
+        nvDPEnablePsrPr(pDpyEvo->pConnectorEvo->pDpLibConnector);
+    }
 
     /*
      * WAR: Some monitors clear the MSA_TIMING_PAR_IGNORE_EN bit in the

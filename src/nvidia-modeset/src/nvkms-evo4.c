@@ -37,6 +37,7 @@
 #include "nvkms-prealloc.h"
 #include "nv-float.h"
 #include "nvkms-dpy.h"
+#include "dp/nvdp-connector.h"
 #include "nvkms-vrr.h"
 #include "nvkms-sync.h"
 #include <class/clc37dcrcnotif.h> // NVC37D_NOTIFIER_CRC
@@ -2688,10 +2689,41 @@ static void EvoSetDpVscSdpCA(const NVDispEvoRec *pDispEvo,
     }
 
     nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_CTRL(head), 1);
-    nvDmaSetEvoMethodData(pChannel,
-        (DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
-         DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PSR1) |
-         DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC)));
+    {
+        NvU32 vscCtrl =
+            (DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _ENABLE, _ENABLE) |
+             DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC));
+        const NVConnectorEvoRec *pConnectorEvo =
+            pDispEvo->headState[head].pConnectorEvo;
+        NVDPLibConnectorPtr pDpLibConnector =
+            (pConnectorEvo != NULL) ? pConnectorEvo->pDpLibConnector : NULL;
+
+        if (nvkms_enable_panel_replay() &&
+            nvDPIsPanelReplaySupported(pDpLibConnector)) {
+            nvDmaSetStartEvoMethod(pChannel,
+                NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
+            nvDmaSetEvoMethodData(pChannel,
+                DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE,
+                        _ONE_SHOT_SELF_REFRESH));
+            vscCtrl |=
+                DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PANEL_REPLAY) |
+                DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _SELF_REFRESH, _ENABLE);
+        } else if (nvkms_enable_psr() &&
+                   nvDPIsPsrSupported(pDpLibConnector)) {
+            nvDmaSetStartEvoMethod(pChannel,
+                NVCA7D_HEAD_SET_DISPLAY_RATE(head), 1);
+            nvDmaSetEvoMethodData(pChannel,
+                DRF_DEF(CA7D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE,
+                        _ONE_SHOT_SELF_REFRESH));
+            vscCtrl |=
+                DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PSR1) |
+                DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _SELF_REFRESH, _ENABLE);
+        } else {
+            vscCtrl |=
+                DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _MODE, _PSR1);
+        }
+        nvDmaSetEvoMethodData(pChannel, vscCtrl);
+    }
 
     nvDmaSetStartEvoMethod(pChannel, NVCA7D_HEAD_SET_VSC_SDP_HEADER(head), 1);
     nvDmaSetEvoMethodData(pChannel,
