@@ -188,6 +188,7 @@ struct rw_semaphore nv_system_pm_lock;
 #if defined(CONFIG_PM)
 static nv_power_state_t nv_system_power_state;
 static nv_pm_action_depth_t nv_system_pm_action_depth;
+static NvBool nv_restore_prepared;
 struct semaphore nv_system_power_state_lock;
 
 #include <linux/suspend.h>
@@ -196,6 +197,32 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
 static struct notifier_block nv_pm_nb = {
     .notifier_call = nv_pm_notifier,
 };
+
+static int __init nv_register_pm_notifier(void)
+{
+    /*
+     * If software_resume() is already in progress, do not bind a GPU
+     * after missing PM_RESTORE_PREPARE. Release the system sleep lock
+     * before PCI registration, which may wait for unrelated probes.
+     */
+#if NV_IS_EXPORT_SYMBOL_PRESENT_lock_system_sleep && NV_IS_EXPORT_SYMBOL_PRESENT_unlock_system_sleep
+    int rc;
+#if defined(NV_LOCK_SYSTEM_SLEEP_RETURNS_FLAGS)
+    unsigned int flags = lock_system_sleep();
+#else
+    lock_system_sleep();
+#endif
+    rc = register_pm_notifier(&nv_pm_nb);
+#if defined(NV_LOCK_SYSTEM_SLEEP_RETURNS_FLAGS)
+    unlock_system_sleep(flags);
+#else
+    unlock_system_sleep();
+#endif
+    return rc;
+#else
+    return register_pm_notifier(&nv_pm_nb);
+#endif
+}
 #endif
 
 void *nvidia_p2p_page_t_cache;
@@ -940,24 +967,11 @@ static int __init nvidia_init_module(void)
         return rc;
     }
 
-#if defined(CONFIG_PM)
-    if (NVreg_UseKernelSuspendNotifiers)
-    {
-        /* Register PM notifier for automatic suspend/resume */
-        rc = register_pm_notifier(&nv_pm_nb);
-        if (rc != 0)
-        {
-            nv_printf(NV_DBG_ERRORS, "NVRM: Failed to register PM notifier\n");
-            goto procfs_exit;
-        }
-    }
-#endif
-
     rc = nv_caps_root_init();
     if (rc < 0)
     {
         nv_printf(NV_DBG_ERRORS, "NVRM: failed to initialize capabilities.\n");
-        goto pm_notifier_exit;
+        goto procfs_exit;
     }
 
     rc = nv_caps_imex_init();
@@ -994,10 +1008,23 @@ static int __init nvidia_init_module(void)
 
     nv_global_registry_keys_init(sp);
 
+#if defined(CONFIG_PM)
+    /* The notifier needs the device list, PM locks and UVM to be ready. */
+    if (NVreg_UseKernelSuspendNotifiers)
+    {
+        rc = nv_register_pm_notifier();
+        if (rc != 0)
+        {
+            nv_printf(NV_DBG_ERRORS, "NVRM: Failed to register PM notifier\n");
+            goto uvm_exit;
+        }
+    }
+#endif
+
     rc = nv_drivers_init();
     if (rc < 0)
     {
-        goto uvm_exit;
+        goto pm_notifier_exit;
     }
 
     warn_unprobed = (atomic_read(&num_probed_nv_devices) != count);
@@ -1093,7 +1120,15 @@ partial_chrdev_exit:
 drivers_exit:
     nv_drivers_exit();
 
+pm_notifier_exit:
+#if defined(CONFIG_PM)
+    if (NVreg_UseKernelSuspendNotifiers)
+    {
+        unregister_pm_notifier(&nv_pm_nb);
+    }
+
 uvm_exit:
+#endif
 #if defined(NV_UVM_ENABLE)
     nv_uvm_exit();
 #endif
@@ -1107,15 +1142,7 @@ caps_imex_exit:
 caps_root_exit:
     nv_caps_root_exit();
 
-pm_notifier_exit:
-#if defined(CONFIG_PM)
-    if (NVreg_UseKernelSuspendNotifiers)
-    {
-        unregister_pm_notifier(&nv_pm_nb);
-    }
-
 procfs_exit:
-#endif
     nv_procfs_exit();
 
     return rc;
@@ -1130,6 +1157,13 @@ static void __exit nvidia_exit_module(void)
     nv_unregister_chrdev(0, NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1,
         &nv_linux_devices_cdev);
 
+#if defined(CONFIG_PM)
+    if (NVreg_UseKernelSuspendNotifiers)
+    {
+        unregister_pm_notifier(&nv_pm_nb);
+    }
+#endif
+
 #if defined(NV_UVM_ENABLE)
     nv_uvm_exit();
 #endif
@@ -1141,13 +1175,6 @@ static void __exit nvidia_exit_module(void)
     nv_caps_imex_exit();
 
     nv_caps_root_exit();
-
-#if defined(CONFIG_PM)
-    if (NVreg_UseKernelSuspendNotifiers)
-    {
-        unregister_pm_notifier(&nv_pm_nb);
-    }
-#endif
 
     nv_procfs_exit();
 
@@ -1867,7 +1894,23 @@ static int nv_open_device(nv_state_t *nv, nvidia_stack_t *sp)
             return -EBUSY;
         }
 
+        /*
+         * A kernel client can start a GPU left idle by probe without
+         * taking the userspace PM read lock. Do not wait for the PM
+         * writer here: it may be waiting for ldata_lock or open_q.
+         */
+        if (NVreg_UseKernelSuspendNotifiers && !down_read_trylock(&nv_system_pm_lock))
+        {
+            return -EBUSY;
+        }
+
         rc = nv_start_device(nv, sp);
+
+        if (NVreg_UseKernelSuspendNotifiers)
+        {
+            up_read(&nv_system_pm_lock);
+        }
+
         if (rc != 0)
             return rc;
     }
@@ -1953,8 +1996,8 @@ static void nvidia_open_deferred(void *nvlfp_raw)
      * Deferred opens and system suspend are synchronized by an explicit
      * nvl->open_q flush before suspending.
      *
-     * So, it is safe to proceed without nv_system_pm_lock here (in fact, it
-     * must not be taken to ensure nvl->open_q can make forward progress).
+     * Never block on nv_system_pm_lock here. First open can only try
+     * the read lock so that nvl->open_q can make forward progress.
      */
     down(&nvl->ldata_lock);
     rc = nv_open_device_for_nvlfp(NV_STATE_PTR(nvl), nvlfp->sp, nvlfp);
@@ -4689,6 +4732,13 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
         name = "hibernate";
         break;
 
+    case PM_RESTORE_PREPARE:
+        /* Quiesce the boot kernel's GPUs before switching to the image kernel. */
+        power_state = NV_POWER_STATE_IN_HIBERNATE;
+        name = "restore prepare";
+        break;
+
+    case PM_POST_RESTORE:
     case PM_POST_SUSPEND:
     case PM_POST_HIBERNATION:
         power_state = NV_POWER_STATE_RUNNING;
@@ -4705,6 +4755,7 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
         return NOTIFY_BAD;
     }
 
+    nv_restore_prepared = (event == PM_RESTORE_PREPARE);
     return NOTIFY_OK;
 }
 
@@ -5260,6 +5311,15 @@ int nv_pmops_thaw(
     struct device *dev
 )
 {
+    /*
+     * If the boot kernel aborts the restore, undo the nested freeze so
+     * PM_POST_RESTORE can resume the GPU. Leave snapshot thaw unchanged.
+     */
+    if (nv_restore_prepared)
+    {
+        return nv_pmops_resume(dev);
+    }
+
     return 0;
 }
 
