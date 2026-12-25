@@ -1376,6 +1376,20 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_BUS_TYPE_HAS_IOMMU_OPS" "" "types"
         ;;
 
+        lock_system_sleep_returns_flags)
+            # Linux v6.1 (5950e5d574c6) added the flags argument to
+            # unlock_system_sleep() and made lock_system_sleep() return it.
+            CODE="
+            #include <linux/suspend.h>
+
+            void conftest_lock_system_sleep_returns_flags(void) {
+                unsigned int flags = lock_system_sleep();
+                unlock_system_sleep(flags);
+            }"
+
+            compile_check_conftest "$CODE" "NV_LOCK_SYSTEM_SLEEP_RETURNS_FLAGS" "" "types"
+        ;;
+
         eventfd_signal_has_counter_arg)
             #
             # Determine if eventfd_signal() function has an additional 'counter' argument.
