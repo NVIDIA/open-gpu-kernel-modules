@@ -188,6 +188,7 @@ struct rw_semaphore nv_system_pm_lock;
 #if defined(CONFIG_PM)
 static nv_power_state_t nv_system_power_state;
 static nv_pm_action_depth_t nv_system_pm_action_depth;
+static NvBool nv_restore_prepared;
 struct semaphore nv_system_power_state_lock;
 
 #include <linux/suspend.h>
@@ -4712,6 +4713,7 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
         return NOTIFY_BAD;
     }
 
+    nv_restore_prepared = (event == PM_RESTORE_PREPARE);
     return NOTIFY_OK;
 }
 
@@ -5267,6 +5269,15 @@ int nv_pmops_thaw(
     struct device *dev
 )
 {
+    /*
+     * If the boot kernel aborts the restore, undo the nested freeze so
+     * PM_POST_RESTORE can resume the GPU. Leave snapshot thaw unchanged.
+     */
+    if (nv_restore_prepared)
+    {
+        return nv_pmops_resume(dev);
+    }
+
     return 0;
 }
 
