@@ -4689,6 +4689,13 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
         name = "hibernate";
         break;
 
+    case PM_RESTORE_PREPARE:
+        /* Quiesce the boot kernel's GPUs before switching to the image kernel. */
+        power_state = NV_POWER_STATE_IN_HIBERNATE;
+        name = "restore prepare";
+        break;
+
+    case PM_POST_RESTORE:
     case PM_POST_SUSPEND:
     case PM_POST_HIBERNATION:
         power_state = NV_POWER_STATE_RUNNING;
