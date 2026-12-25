@@ -129,6 +129,10 @@ void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
                              NvU32 head,
                              const char *tag);
 
+NvBool nvEvoSyncCoreAssyFromArmed3(NVDevEvoPtr pDevEvo,
+                                   NVDispEvoPtr pDispEvo,
+                                   NVEvoUpdateState *updateState);
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,

@@ -708,6 +708,16 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
         pDevEvo->coreInitMethodsPending = FALSE;
         nvUpdateUpdateState(pDevEvo, &coreUpdate, pDevEvo->core);
         /*
+         * Mirror all active non-CTXDMA Core state from ARMED into the newly
+         * allocated Core channel's ASSEMBLY cache BEFORE kicking off the first
+         * Core UPDATE. Otherwise reset ASSEMBLY blanks SORs, detaches windows,
+         * and zeroes WINDOW_USAGE_BOUNDS.MAX_PIXELS_FETCHED_PER_LINE.
+         */
+        if (!nvEvoSyncCoreAssyFromArmed3(pDevEvo, pDispEvo0, &coreUpdate)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                        "Seamless kexec takeover: failed syncing Core ASSY from ARMED before first flush");
+        }
+        /*
          * Hardware ARMED HEAD_SET_CONTEXT_DMA_OLUT still points at pre-kexec
          * OLUT surfaces until programmed on Boot 0; because software outputLut
          * starts as NULL with NVKMS_OLUT_FP_NORM_SCALE_DEFAULT, KmsFlip() skips
@@ -741,7 +751,7 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
             }
         }
         nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
-                    "Seamless kexec takeover: flushed pending core init methods and default OLUT without modeset");
+                    "Seamless kexec takeover: synced Core ASSY from ARMED and flushed default OLUT without modeset");
     }
 
     ret = TRUE;
