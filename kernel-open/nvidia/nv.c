@@ -1894,7 +1894,23 @@ static int nv_open_device(nv_state_t *nv, nvidia_stack_t *sp)
             return -EBUSY;
         }
 
+        /*
+         * A kernel client can start a GPU left idle by probe without
+         * taking the userspace PM read lock. Do not wait for the PM
+         * writer here: it may be waiting for ldata_lock or open_q.
+         */
+        if (NVreg_UseKernelSuspendNotifiers && !down_read_trylock(&nv_system_pm_lock))
+        {
+            return -EBUSY;
+        }
+
         rc = nv_start_device(nv, sp);
+
+        if (NVreg_UseKernelSuspendNotifiers)
+        {
+            up_read(&nv_system_pm_lock);
+        }
+
         if (rc != 0)
             return rc;
     }
@@ -1980,8 +1996,8 @@ static void nvidia_open_deferred(void *nvlfp_raw)
      * Deferred opens and system suspend are synchronized by an explicit
      * nvl->open_q flush before suspending.
      *
-     * So, it is safe to proceed without nv_system_pm_lock here (in fact, it
-     * must not be taken to ensure nvl->open_q can make forward progress).
+     * Never block on nv_system_pm_lock here. First open can only try
+     * the read lock so that nvl->open_q can make forward progress.
      */
     down(&nvl->ldata_lock);
     rc = nv_open_device_for_nvlfp(NV_STATE_PTR(nvl), nvlfp->sp, nvlfp);

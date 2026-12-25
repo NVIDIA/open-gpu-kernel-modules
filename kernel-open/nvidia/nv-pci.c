@@ -1028,6 +1028,7 @@ nv_pci_probe_body
     NvU8 regs_bar_index = nv_bar_index_to_os_bar_index(pci_dev,
                                                        NV_GPU_BAR_INDEX_REGS);
     NvBool bar0_requested = NV_FALSE;
+    NvBool pm_read_locked = NV_FALSE;
 
     nv_printf(NV_DBG_SETUP, "NVRM: probing 0x%x 0x%x, class 0x%x\n",
         pci_dev->vendor, pci_dev->device, pci_dev->class);
@@ -1357,6 +1358,21 @@ nv_pci_probe_body
     /* Resolve per-device init_on_probe from NVreg_GpuInitOnProbe policy. */
     nv_set_init_on_probe(nv);
 
+    /*
+     * The notifier must see a started GPU in nv_linux_devices. Keep its
+     * PM writer out until probe has published the GPU and enabled runtime
+     * PM. If the writer got here first, use the normal first-open path.
+     * Waiting for resume in probe would block the PM core's probe barrier.
+     */
+    if (nvl->init_on_probe && NVreg_UseKernelSuspendNotifiers)
+    {
+        pm_read_locked = down_read_trylock(&nv_system_pm_lock);
+        if (!pm_read_locked)
+        {
+            nvl->init_on_probe = NV_FALSE;
+        }
+    }
+
     if (nv_linux_init_open_q(nvl) != 0)
     {
         NV_DEV_PRINTF(NV_DBG_ERRORS, nv, "nv_linux_init_open_q() failed!\n");
@@ -1510,6 +1526,11 @@ nv_pci_probe_body
      */
     rm_enable_dynamic_power_management(sp, nv);
 
+    if (pm_read_locked)
+    {
+        up_read(&nv_system_pm_lock);
+    }
+
     if (nv->ats_support)
         WRITE_ONCE(nv_ats_supported, NV_TRUE);
     else
@@ -1545,6 +1566,11 @@ err_zero_dev:
 err_not_supported:
     nv_lock_destroy_locks(sp, nv);
 failed:
+    if (pm_read_locked)
+    {
+        up_read(&nv_system_pm_lock);
+    }
+
     if (bar0_requested)
     {
         release_mem_region(NV_PCI_RESOURCE_START(pci_dev, regs_bar_index),
