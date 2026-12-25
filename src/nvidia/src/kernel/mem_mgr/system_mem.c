@@ -22,6 +22,7 @@
  */
 
 #include "mem_mgr/system_mem.h"
+#include "mem_mgr/memacct.h"
 #include "vgpu/rpc.h"
 #include "gpu/mem_mgr/mem_desc.h"
 #include "gpu/mem_mgr/mem_mgr.h"
@@ -197,29 +198,8 @@ _sysmemIsGpuFbNumaNode
     return NV_FALSE;
 }
 
-/*!
- * sysmemConstruct
- *
- * @brief
- *     This routine provides common allocation services used by the
- *     following heap allocation functions:
- *       NVOS32_FUNCTION_ALLOC_SIZE
- *       NVOS32_FUNCTION_ALLOC_SIZE_RANGE
- *       NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT
- *
- * @param[in]  pSystemMemory     Pointer to SystemMemory object
- * @param[in]  pCallContext      Pointer to the current CALL_CONTEXT.
- * @param[in]  pParams           Pointer to the alloc params
- *
- * @return 'NV_OK'
- *     Operation completed successfully.
- * @return 'NV_ERR_NO_MEMORY'
- *     There is not enough available memory to satisfy allocation request.
- * @return 'NV_ERR_INSUFFICIENT_RESOURCES'
- *     Not enough available resources to satisfy allocation request.
- */
-NV_STATUS
-sysmemConstruct_IMPL
+static NV_STATUS
+_sysmemConstruct
 (
     SystemMemory *pSystemMemory,
     CALL_CONTEXT *pCallContext,
@@ -754,6 +734,76 @@ failed_destroy_memdesc:
     return rmStatus;
 }
 
+/*!
+ * sysmemConstruct
+ *
+ * @brief
+ *     This routine provides common allocation services used by the
+ *     following heap allocation functions:
+ *       NVOS32_FUNCTION_ALLOC_SIZE
+ *       NVOS32_FUNCTION_ALLOC_SIZE_RANGE
+ *       NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT
+ *
+ * @param[in]  pSystemMemory     Pointer to SystemMemory object
+ * @param[in]  pCallContext      Pointer to the current CALL_CONTEXT.
+ * @param[in]  pParams           Pointer to the alloc params
+ *
+ * @return 'NV_OK'
+ *     Operation completed successfully.
+ * @return 'NV_ERR_NO_MEMORY'
+ *     There is not enough available memory to satisfy allocation request.
+ * @return 'NV_ERR_INSUFFICIENT_RESOURCES'
+ *     Not enough available resources to satisfy allocation request.
+ */
+NV_STATUS
+sysmemConstruct_IMPL
+(
+    SystemMemory *pSystemMemory,
+    CALL_CONTEXT *pCallContext,
+    RS_RES_ALLOC_PARAMS_INTERNAL *pParams
+)
+{
+    Memory *pMemory = staticCast(pSystemMemory, Memory);
+    NV_MEMORY_ALLOCATION_PARAMS *pAllocData = pParams->pAllocParams;
+    OBJGPU *pGpu = pMemory->pGpu;
+    RmClient *pRmClient = dynamicCast(pCallContext->pClient, RmClient);
+    NV_STATUS status;
+
+    if (RS_IS_COPY_CTOR(pParams))
+    {
+        Memory *pMemorySrc = dynamicCast(pParams->pSrcRef->pResource, Memory);
+
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            _sysmemConstruct(pSystemMemory, pCallContext, pParams));
+
+        // copy and reference any memory accounting charges
+        pMemory->pCharge = pMemorySrc->pCharge;
+        memacctIncrementChargeRefCount(pMemory->pCharge);
+        return NV_OK;
+    }
+
+    NV_ASSERT_OR_RETURN(pRmClient != NULL, NV_ERR_INVALID_CLIENT);
+
+    //
+    // Zero-FB GPUs back device memory with system memory, so it is accounted
+    // here instead of in vidmemConstruct.
+    //
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb && !IS_MIG_ENABLED(pGpu))
+    {
+        NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+            memacctTryCharge(pRmClient, pGpu->gpuId, pAllocData->size, &pMemory->pCharge));
+    }
+
+    status = _sysmemConstruct(pSystemMemory, pCallContext, pParams);
+    if (status != NV_OK)
+    {
+        memacctReleaseCharge(pMemory->pCharge);
+        pMemory->pCharge = NULL;
+    }
+
+    return status;
+}
+
 NV_STATUS
 sysmemCtrlCmdGetSurfaceNumPhysPages_IMPL
 (
@@ -1071,6 +1121,9 @@ void sysmemDestruct_IMPL(SystemMemory *pSystemMemory)
     MEMORY_DESCRIPTOR *pMemDesc = pMemory->pMemDesc;
     OBJGPU             *pGpu;
     MemoryManager      *pMemoryManager;
+
+    memacctReleaseCharge(pMemory->pCharge);
+    pMemory->pCharge = NULL;
 
     if (memdescGetFlag(pMemDesc, MEMDESC_FLAGS_ALLOC_FROM_SCANOUT_CARVEOUT))
     {

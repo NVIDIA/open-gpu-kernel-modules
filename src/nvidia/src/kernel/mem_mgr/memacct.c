@@ -62,7 +62,7 @@ struct MemoryCharge
     ClientGroupID cligrp;
     NvLength size;
     void *osPool;
-    int refCount;
+    volatile NvU32 refCount;
 };
 
 static NV_STATUS memacctTryChargeOs(void *osRegion, ClientGroupID cligrp, NvLength size, MemoryCharge **ppCharge)
@@ -164,7 +164,7 @@ void memacctIncrementChargeRefCount(MemoryCharge *pCharge)
     if (pCharge == NULL)
         return;
 
-    pCharge->refCount++;
+    portAtomicIncrementU32(&pCharge->refCount);
 }
 
 NV_STATUS memacctTryCharge(RmClient *pRmClient, NvU32 gpuId, NvLength size, MemoryCharge **ppCharge)
@@ -288,7 +288,7 @@ void memacctReleaseCharge(MemoryCharge *pCharge)
     if (pCharge == NULL)
         return;
 
-    if (--pCharge->refCount)
+    if (portAtomicDecrementU32(&pCharge->refCount) != 0)
         return;
 
     notify = NV_FALSE;
@@ -432,6 +432,24 @@ NvCgroupImpl memacctActiveImplementation(void)
     return g_memacct.impl;
 }
 
+//
+// Zero-FB GPUs have no local memory: their allocations are backed by system
+// memory, so the region is sized to the memory of the CPU NUMA node that the
+// GPU is attached to. Firmware may not report a node on single node systems.
+//
+static NvU64 memacctGetZeroFbRegionSize(OBJGPU *pGpu)
+{
+    NvS32 nodeId = pGpu->cpuNumaNodeId;
+    NvU64 freeBytes = 0;
+    NvU64 totalBytes = 0;
+
+    if (nodeId == NV0000_CTRL_NO_NUMA_NODE)
+        nodeId = 0;
+
+    osGetNumaMemoryUsage(nodeId, &freeBytes, &totalBytes);
+    return totalBytes;
+}
+
 NV_STATUS memacctInitGpuInfo(OBJGPU *pGpu)
 {
     NvU64 id;
@@ -462,8 +480,15 @@ NV_STATUS memacctInitGpuInfo(OBJGPU *pGpu)
     bIsPmaEnabled = memmgrIsPmaInitialized(pMemoryManager);
     pHeap = GPU_GET_HEAP(pGpu);
 
-    size = memmgrGetTotalRamSizeBytes(pGpu, pMemoryManager, pKernelMemorySystem, pHeap, NULL,
-        bIsPmaEnabled);
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        size = memacctGetZeroFbRegionSize(pGpu);
+    }
+    else
+    {
+        size = memmgrGetTotalRamSizeBytes(pGpu, pMemoryManager, pKernelMemorySystem, pHeap, NULL,
+            bIsPmaEnabled);
+    }
     if (size == 0)
     {
         NV_PRINTF(LEVEL_INFO, "region %llx zero size, ignoring\n", id);
@@ -471,9 +496,17 @@ NV_STATUS memacctInitGpuInfo(OBJGPU *pGpu)
     }
 
     NV_PRINTF(LEVEL_INFO, "creating new memacct region %llx size %llu\n", id, size);
-    freeSize = memmgrGetHeapFreeBytes(pGpu, pMemoryManager, pKernelMIGManager, pHeap,
-        bIsPmaEnabled, NV_FALSE);
-    precharge = size - freeSize;
+    if (pGpu->pGpuArch->bGpuArchIsZeroFb)
+    {
+        // Memory already in use belongs to the rest of the system, not to the GPU.
+        precharge = 0;
+    }
+    else
+    {
+        freeSize = memmgrGetHeapFreeBytes(pGpu, pMemoryManager, pKernelMIGManager, pHeap,
+            bIsPmaEnabled, NV_FALSE);
+        precharge = size - freeSize;
+    }
     prechargePool = NULL;
 
     osRegion = NULL;
