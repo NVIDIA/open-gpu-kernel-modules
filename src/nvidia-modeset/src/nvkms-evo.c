@@ -5331,6 +5331,8 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                                            &defaultValidationParams);
                 pDispEvo->headState[primaryHead].timings = hwTimings;
                 pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, primaryHead,
+                                           &pDispEvo->headState[primaryHead]);
                 pApiHeadState->timings = hwTimings;
                 pApiHeadState->inheritedMode.valid = TRUE;
                 pApiHeadState->inheritedMode.dpyId =
@@ -5374,8 +5376,12 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                                            &defaultValidationParams);
                 pDispEvo->headState[primaryHead].timings = hwTimings;
                 pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, primaryHead,
+                                           &pDispEvo->headState[primaryHead]);
                 pDispEvo->headState[secondaryHead].timings = secTimings;
                 pDispEvo->headState[secondaryHead].pixelDepth = secDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, secondaryHead,
+                                           &pDispEvo->headState[secondaryHead]);
                 pApiHeadState->timings = combinedHw;
                 pApiHeadState->inheritedMode.valid = TRUE;
                 pApiHeadState->inheritedMode.dpyId =
@@ -5385,6 +5391,67 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
             } else {
                 allActiveHeadsAdopted = FALSE;
                 continue;
+            }
+
+            /* Populate software color attributes to match adopted ARMED state. */
+            pApiHeadState->attributes.dvc = 0;
+            pApiHeadState->attributes.color.range =
+                (pDispEvo->headState[primaryHead].procAmp.colorRange == NVT_COLOR_RANGE_LIMITED) ?
+                    NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED :
+                    NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
+            switch (pDispEvo->headState[primaryHead].procAmp.colorFormat) {
+            case NVT_COLOR_FORMAT_YCbCr444:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
+                break;
+            case NVT_COLOR_FORMAT_YCbCr422:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
+                break;
+            case NVT_COLOR_FORMAT_YCbCr420:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420;
+                break;
+            case NVT_COLOR_FORMAT_RGB:
+            default:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+                break;
+            }
+            switch (pDispEvo->headState[primaryHead].pixelDepth) {
+            case NVKMS_PIXEL_DEPTH_18_444:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+                break;
+            case NVKMS_PIXEL_DEPTH_30_444:
+            case NVKMS_PIXEL_DEPTH_20_422:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+                break;
+            case NVKMS_PIXEL_DEPTH_36_444:
+            case NVKMS_PIXEL_DEPTH_24_422:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+                break;
+            default:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                break;
+            }
+            switch (pDispEvo->headState[primaryHead].procAmp.colorimetry) {
+            case NVT_COLORIMETRY_YUV_601:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT601;
+                break;
+            case NVT_COLORIMETRY_YUV_709:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT709;
+                break;
+            case NVT_COLORIMETRY_BT2020RGB:
+            case NVT_COLORIMETRY_BT2020YCC:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
+                break;
+            default:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+                break;
             }
 
             if (!windowsAligned) {
@@ -5402,6 +5469,7 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
             nvEvoReadArmedHeadDiag3(pDevEvo, primaryHead,
                                     &priStall, &priRate, &priDsc,
                                     NULL, NULL, NULL);
+            nvEvoLogArmedColorDiag3(pDispEvo, primaryHead, "adopted");
             if (numHwHeads == 2) {
                 NvU32 secHead = BIT_IDX_32(hwHeadsMask & ~NVBIT(primaryHead));
                 if (secHead < pDevEvo->numHeads) {
@@ -5411,6 +5479,7 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
                     nvEvoReadArmedHeadDiag3(pDevEvo, secHead,
                                             &secStall, &secRate, &secDsc,
                                             NULL, NULL, NULL);
+                    nvEvoLogArmedColorDiag3(pDispEvo, secHead, "adopted");
                 }
             }
 

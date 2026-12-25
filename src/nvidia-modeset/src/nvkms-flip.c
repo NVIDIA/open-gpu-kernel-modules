@@ -23,6 +23,7 @@
 
 #include "nvkms-dma.h"
 #include "nvkms-evo.h"
+#include "nvkms-evo3.h"
 #include "nvkms-flip.h"
 #include "nvkms-hw-flip.h"
 #include "nvkms-lut.h"
@@ -702,14 +703,45 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
      * point.
      */
     if (pDevEvo->coreInitMethodsPending && pDevEvo->seamlessKexecInherited) {
+        NVDispEvoPtr pDispEvo0 = pDevEvo->pDispEvo[0];
         NVEvoUpdateState coreUpdate = { };
         pDevEvo->coreInitMethodsPending = FALSE;
         nvUpdateUpdateState(pDevEvo, &coreUpdate, pDevEvo->core);
-        nvEvoUpdateAndKickOff(pDevEvo->pDispEvo[0], TRUE /* sync */,
+        /*
+         * Hardware ARMED HEAD_SET_CONTEXT_DMA_OLUT still points at pre-kexec
+         * OLUT surfaces until programmed on Boot 0; because software outputLut
+         * starts as NULL with NVKMS_OLUT_FP_NORM_SCALE_DEFAULT, KmsFlip() skips
+         * dirty.olut when the client leaves OLUT at default. Re-point all
+         * active inherited heads at Boot 0's identity defaultLut before
+         * release-scanout-pin scrubs the pre-kexec OLUT VRAM.
+         */
+        if (pDispEvo0 != NULL && pDevEvo->lut.defaultLut != NULL &&
+            pDevEvo->hal->SetOutputLut != NULL) {
+            const NvU32 sd = pDispEvo0->displayOwner;
+            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+                if (!nvHeadIsActive(pDispEvo0, head)) {
+                    continue;
+                }
+                pDevEvo->hal->SetOutputLut(
+                    pDevEvo, sd, head,
+                    &pDevEvo->gpus[sd].headState[head].outputLut,
+                    pDevEvo->gpus[sd].headState[head].olutFpNormScale,
+                    &coreUpdate,
+                    pDispEvo0->headState[head].bypassComposition);
+            }
+        }
+        nvEvoUpdateAndKickOff(pDispEvo0, TRUE /* sync */,
                               &coreUpdate, TRUE /* releaseElv */);
-        nvClearInheritedVrrStallLock(pDevEvo->pDispEvo[0]);
+        nvClearInheritedVrrStallLock(pDispEvo0);
+        if (pDispEvo0 != NULL) {
+            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+                if (nvHeadIsActive(pDispEvo0, head)) {
+                    nvEvoLogArmedColorDiag3(pDispEvo0, head, "post-core-flush");
+                }
+            }
+        }
         nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
-                    "Seamless kexec takeover: flushed pending core init methods without modeset");
+                    "Seamless kexec takeover: flushed pending core init methods and default OLUT without modeset");
     }
 
     ret = TRUE;

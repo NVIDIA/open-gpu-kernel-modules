@@ -1748,6 +1748,118 @@ NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
     return TRUE;
 }
 
+void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NVDispHeadStateEvoRec *pHeadState)
+{
+    NvU32 procAmpRaw;
+    NvU32 hwColorSpace, hwDynRange, hwChromaLpf;
+
+    if (pHeadState == NULL) {
+        return;
+    }
+
+    /* Default to neutral saturation (DVC=0 -> satCos=1024) and full-range RGB
+     * so EvoSetOCsc0C5() never multiplies chroma by zero on an inherited head. */
+    pHeadState->procAmp.satCos = 1024;
+    pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_RGB;
+    pHeadState->procAmp.colorRange = NVT_COLOR_RANGE_FULL;
+    pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_RGB;
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    procAmpRaw = nvDmaLoadPioMethod(pDevEvo->pSubDevices[0]->pCoreDma,
+                                    NVC57D_HEAD_SET_PROCAMP(head));
+    if (procAmpRaw == 0xFFFFFFFFU) {
+        return;
+    }
+
+    hwColorSpace = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _COLOR_SPACE, procAmpRaw);
+    hwDynRange   = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _DYNAMIC_RANGE, procAmpRaw);
+    hwChromaLpf  = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _CHROMA_LPF, procAmpRaw);
+
+    switch (hwColorSpace) {
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_601:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_601;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_709:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_709;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_2020:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_BT2020YCC;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_RGB:
+    default:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_RGB;
+        break;
+    }
+
+    pHeadState->procAmp.colorRange =
+        (hwDynRange == NVC57D_HEAD_SET_PROCAMP_DYNAMIC_RANGE_CEA) ?
+            NVT_COLOR_RANGE_LIMITED : NVT_COLOR_RANGE_FULL;
+
+    if (hwChromaLpf == NVC57D_HEAD_SET_PROCAMP_CHROMA_LPF_ENABLE) {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr420;
+    } else if (hwColorSpace != NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_RGB) {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr444;
+    } else {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_RGB;
+    }
+}
+
+void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
+                             NvU32 head,
+                             const char *tag)
+{
+    NVDevEvoPtr pDevEvo;
+    const void *pCoreDma;
+    NvU32 procamp, olutDma, olutCtrl, olutScale;
+    NvU32 ocsc0Ctrl, ocsc0C00, ocsc1Ctrl, clampG;
+    NvU32 win = 0xFFFFFFFFU, fmtBounds = 0, winBounds = 0;
+
+    if (pDispEvo == NULL || pDispEvo->pDevEvo == NULL ||
+        head >= pDispEvo->pDevEvo->numHeads) {
+        return;
+    }
+
+    pDevEvo = pDispEvo->pDevEvo;
+    if (!WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    pCoreDma  = pDevEvo->pSubDevices[0]->pCoreDma;
+    procamp   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_PROCAMP(head));
+    olutDma   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTEXT_DMA_OLUT(head));
+    olutCtrl  = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OLUT_CONTROL(head));
+    olutScale = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OLUT_FP_NORM_SCALE(head));
+    ocsc0Ctrl = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC0CONTROL(head));
+    ocsc0C00  = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC0COEFFICIENT_C00(head));
+    ocsc1Ctrl = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC1CONTROL(head));
+    clampG    = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CLAMP_RANGE_GREEN(head));
+
+    if (pDevEvo->head[head].numLayers > NVKMS_MAIN_LAYER &&
+        pDevEvo->head[head].layer[NVKMS_MAIN_LAYER] != NULL) {
+        win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(
+            pDevEvo->head[head].layer[NVKMS_MAIN_LAYER]->channelMask);
+        if (win < pDevEvo->numWindows) {
+            fmtBounds = nvDmaLoadPioMethod(pCoreDma,
+                NVC37D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(win));
+            winBounds = nvDmaLoadPioMethod(pCoreDma,
+                NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win));
+        }
+    }
+
+    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                 "Seamless kexec diag [%s]: head=%u procamp=0x%x olut_dma=0x%x olut_ctrl=0x%x olut_scale=0x%x ocsc0=0x%x c00=0x%x ocsc1=0x%x clampG=0x%x win=%u fmtB=0x%x winB=0x%x",
+                 tag ? tag : "?",
+                 head, procamp, olutDma, olutCtrl, olutScale,
+                 ocsc0Ctrl, ocsc0C00, ocsc1Ctrl, clampG,
+                 win, fmtBounds, winBounds);
+}
+
 NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
                                   NvU32 head,
                                   NVHwModeTimingsEvo *pHwTimings,

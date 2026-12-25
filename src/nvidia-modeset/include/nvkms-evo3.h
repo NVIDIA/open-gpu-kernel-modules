@@ -121,6 +121,14 @@ NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
                                NvBool *pVrrStallActive,
                                NvBool *pCrashLockUnstall);
 
+void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NVDispHeadStateEvoRec *pHeadState);
+
+void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
+                             NvU32 head,
+                             const char *tag);
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,
