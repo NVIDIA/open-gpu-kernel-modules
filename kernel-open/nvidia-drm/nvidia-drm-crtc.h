@@ -79,11 +79,16 @@ struct nv_drm_crtc {
     spinlock_t flip_list_lock;
 
     /*
-     * True after seamless kexec CRTC adoption until nvidia-drm submits its
-     * first flip on this CRTC; suppresses spurious empty-queue WARN_ON from
-     * hardware awaken flushes when inherited windows are torn down.
+     * Bounded grace budget after seamless kexec CRTC adoption to absorb
+     * spurious empty-queue flip events from pre-kexec / coreInitMethodsPending
+     * releaseElv awaken flushes and the initial old_fb==NULL transition across
+     * all layers without tripping WARN_ON(nv_flip == NULL).
+     *
+     * inherited_spurious_until stays 0 until the first DRM flip is enqueued
+     * (so waiting at SDDM cannot expire the budget), then arms a 5s deadline.
      */
-    bool inherited_unflipped;
+    u8 inherited_spurious_flips;
+    unsigned long inherited_spurious_until;
 
     /**
      * @modeset_permission_filep:
@@ -347,7 +352,10 @@ static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
                                             struct nv_drm_flip *nv_flip)
 {
     spin_lock(&nv_crtc->flip_list_lock);
-    nv_crtc->inherited_unflipped = false;
+    if (nv_crtc->inherited_spurious_flips > 0 &&
+        nv_crtc->inherited_spurious_until == 0) {
+        nv_crtc->inherited_spurious_until = jiffies + 5 * HZ;
+    }
     list_add(&nv_flip->list_entry, &nv_crtc->flip_list);
     spin_unlock(&nv_crtc->flip_list_lock);
 }

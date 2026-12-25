@@ -3789,7 +3789,8 @@ void nv_drm_adopt_inherited_modes(struct nv_drm_device *nv_dev)
             drm_mode_copy(&crtc->mode, &crtc->state->mode);
 
             spin_lock(&nv_crtc->flip_list_lock);
-            nv_crtc->inherited_unflipped = true;
+            nv_crtc->inherited_spurious_flips = 4;
+            nv_crtc->inherited_spurious_until = 0;
             spin_unlock(&nv_crtc->flip_list_lock);
 
             nv_dev->hasInheritedActiveHeads = NV_TRUE;
@@ -3844,7 +3845,8 @@ void nv_drm_adopt_inherited_modes(struct nv_drm_device *nv_dev)
                 crtc->enabled = false;
                 memset(&crtc->mode, 0, sizeof(crtc->mode));
                 spin_lock(&nv_crtc->flip_list_lock);
-                nv_crtc->inherited_unflipped = false;
+                nv_crtc->inherited_spurious_flips = 0;
+                nv_crtc->inherited_spurious_until = 0;
                 spin_unlock(&nv_crtc->flip_list_lock);
             }
 

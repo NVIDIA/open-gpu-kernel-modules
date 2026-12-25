@@ -1099,9 +1099,15 @@ void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
     }
 
     spin_lock(&nv_crtc->flip_list_lock);
-    if (nv_crtc->inherited_unflipped && list_empty(&nv_crtc->flip_list)) {
-        spin_unlock(&nv_crtc->flip_list_lock);
-        return;
+    if (nv_crtc->inherited_spurious_flips > 0 &&
+        list_empty(&nv_crtc->flip_list)) {
+        if (nv_crtc->inherited_spurious_until == 0 ||
+            time_before(jiffies, nv_crtc->inherited_spurious_until)) {
+            nv_crtc->inherited_spurious_flips--;
+            spin_unlock(&nv_crtc->flip_list_lock);
+            return;
+        }
+        nv_crtc->inherited_spurious_flips = 0;
     }
     spin_unlock(&nv_crtc->flip_list_lock);
 
