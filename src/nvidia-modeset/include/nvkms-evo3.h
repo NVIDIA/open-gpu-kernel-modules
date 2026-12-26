@@ -125,6 +125,11 @@ void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
                                 NvU32 head,
                                 NVDispHeadStateEvoRec *pHeadState);
 
+void nvEvoReadArmedHeadCtxDmas3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NvU32 *pOlutCtxDma,
+                                NvU32 *pCursorCtxDma);
+
 void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
                              NvU32 head,
                              const char *tag);

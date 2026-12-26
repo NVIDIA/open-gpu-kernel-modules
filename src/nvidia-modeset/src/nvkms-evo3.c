@@ -1810,6 +1810,39 @@ void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
     }
 }
 
+void nvEvoReadArmedHeadCtxDmas3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NvU32 *pOlutCtxDma,
+                                NvU32 *pCursorCtxDma)
+{
+    const void *pCoreDma;
+    NvU32 olut = 0, cursor = 0;
+
+    if (pOlutCtxDma != NULL) {
+        *pOlutCtxDma = 0;
+    }
+    if (pCursorCtxDma != NULL) {
+        *pCursorCtxDma = 0;
+    }
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    olut = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTEXT_DMA_OLUT(head));
+    cursor = nvDmaLoadPioMethod(pCoreDma,
+                                NVC37D_HEAD_SET_CONTEXT_DMA_CURSOR(head, 0));
+
+    if (pOlutCtxDma != NULL && olut != 0xFFFFFFFFU) {
+        *pOlutCtxDma = olut;
+    }
+    if (pCursorCtxDma != NULL && cursor != 0xFFFFFFFFU) {
+        *pCursorCtxDma = cursor;
+    }
+}
+
 void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
                              NvU32 head,
                              const char *tag)

@@ -5503,6 +5503,65 @@ static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
     }
 
     if (inheritedCount > 0 && allActiveHeadsAdopted && allWindowsAligned) {
+        /*
+         * Avoid colliding with pre-kexec ARMED display CTXDMA handles pinned
+         * in NVDisplay's instance-memory hash table until the incoming
+         * compositor flips every head. Bits [14:13] of clientData are unused
+         * by NVKMS_RM_HANDLE_SPACE_DEVICE() (bits [10:0]) and
+         * nvFreeUnixRmHandle() masks only the low 16 bits, so rotating the
+         * bank here keeps all post-adoption LUT/notifier/semaphore/FB handles
+         * strictly disjoint from inherited scanout handles across kexec hops.
+         */
+        const NvU32 curBank = pDevEvo->handleAllocator.clientData;
+        const NvU32 rmClientBank = (nvEvoGlobal.clientHandle >> 16) & 0xFFFFU;
+        NvU32 usedBanks[NVKMS_MAX_HEADS_PER_DISP * 2];
+        NvU32 numUsedBanks = 0;
+
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+                NvU32 olutDma = 0, cursorDma = 0;
+
+                if (!nvHeadIsActive(pDispEvo, head)) {
+                    continue;
+                }
+
+                nvEvoReadArmedHeadCtxDmas3(pDevEvo, head, &olutDma, &cursorDma);
+                if (olutDma != 0 && numUsedBanks < ARRAY_LEN(usedBanks)) {
+                    usedBanks[numUsedBanks++] = (olutDma >> 16) & 0xFFFFU;
+                }
+                if (cursorDma != 0 && numUsedBanks < ARRAY_LEN(usedBanks)) {
+                    usedBanks[numUsedBanks++] = (cursorDma >> 16) & 0xFFFFU;
+                }
+            }
+        }
+
+        if (numUsedBanks > 0) {
+            static const NvU32 kBankXor[] = { 0x0000U, 0x4000U, 0x2000U, 0x6000U };
+            NvU32 chosenBank = curBank;
+
+            for (NvU32 bi = 0; bi < ARRAY_LEN(kBankXor); bi++) {
+                const NvU32 cand = curBank ^ kBankXor[bi];
+                NvBool conflict = (cand == 0U || cand == rmClientBank);
+
+                for (NvU32 ui = 0; !conflict && ui < numUsedBanks; ui++) {
+                    if (usedBanks[ui] == cand) {
+                        conflict = TRUE;
+                    }
+                }
+                if (!conflict) {
+                    chosenBank = cand;
+                    break;
+                }
+            }
+
+            if (chosenBank != curBank) {
+                pDevEvo->handleAllocator.clientData = chosenBank;
+                nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                            "Seamless kexec takeover: rotated RM handle bank 0x%04x -> 0x%04x (avoiding %u inherited ARMED CTXDMA bank refs)",
+                            curBank, chosenBank, numUsedBanks);
+            }
+        }
+
         FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
             for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
                 NVDispApiHeadStateEvoRec *pApiHeadState =
