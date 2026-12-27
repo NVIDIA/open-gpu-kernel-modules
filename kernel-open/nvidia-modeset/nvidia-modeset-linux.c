@@ -557,9 +557,24 @@ static struct semaphore nvkms_lock;
  * operations.  This depends on the state of the system when the NVKMS
  * suspend/resume callbacks are invoked.  NVKMS uses a single
  * RW lock, nvkms_pm_lock, for this synchronization.
+ *
+ * nvkms_pm_lock is only held for short periods. While the system is
+ * suspended, nvkms_system_suspended keeps clients out, and they sleep on
+ * nvkms_pm_wait_queue.
+ *
+ * A GPU that was unplugged during the suspend is removed before
+ * nvkms_resume() runs, with its device lock held. The kernel waits for that
+ * lock to finish resuming, so the removal can't wait for nvkms_resume().
+ * nvkms_num_removals lets clients in the kernel through in the meantime.
+ * That includes nvkms_kthread_q, which the removal flushes.
+ *
+ * Both variables are written with nvkms_pm_lock held for writing.
  *************************************************************************/
 
 static struct rw_semaphore nvkms_pm_lock;
+static NvBool nvkms_system_suspended = NV_FALSE;
+static unsigned int nvkms_num_removals = 0;
+static DECLARE_WAIT_QUEUE_HEAD(nvkms_pm_wait_queue);
 
 /*************************************************************************
  * NVKMS executes almost all of its queued work items on a single
@@ -605,9 +620,49 @@ struct nvkms_per_open {
  * threads going into suspend.
  *************************************************************************/
 
+static inline NvBool nvkms_pm_blocked(NvBool kernel_client)
+{
+    if (kernel_client && (READ_ONCE(nvkms_num_removals) != 0)) {
+        return NV_FALSE;
+    }
+
+    return READ_ONCE(nvkms_system_suspended);
+}
+
 static inline int nvkms_read_trylock_pm_lock(void)
 {
-    return !down_read_trylock(&nvkms_pm_lock);
+    if (!down_read_trylock(&nvkms_pm_lock)) {
+        return 1;
+    }
+
+    if (nvkms_pm_blocked(NV_FALSE /* kernel_client */)) {
+        up_read(&nvkms_pm_lock);
+        return 1;
+    }
+
+    return 0;
+}
+
+static inline int nvkms_read_lock_pm_lock_interruptible(void)
+{
+    while (NV_TRUE) {
+        int status = nv_down_read_interruptible(&nvkms_pm_lock);
+
+        if (status != 0) {
+            return status;
+        }
+
+        if (!nvkms_pm_blocked(NV_FALSE /* kernel_client */)) {
+            return 0;
+        }
+
+        up_read(&nvkms_pm_lock);
+
+        if (wait_event_interruptible(nvkms_pm_wait_queue,
+                !nvkms_pm_blocked(NV_FALSE /* kernel_client */)) != 0) {
+            return -EINTR;
+        }
+    }
 }
 
 static inline void nvkms_read_lock_pm_lock(void)
@@ -620,12 +675,25 @@ static inline void nvkms_read_lock_pm_lock(void)
          * blocking wait for the PM lock.
          */
         down_read(&nvkms_pm_lock);
+
+        while (nvkms_pm_blocked(NV_TRUE /* kernel_client */)) {
+            up_read(&nvkms_pm_lock);
+            wait_event(nvkms_pm_wait_queue,
+                       !nvkms_pm_blocked(NV_TRUE /* kernel_client */));
+            down_read(&nvkms_pm_lock);
+        }
     } else {
         /*
          * For freezable tasks, make sure we give the kernel an opportunity to
          * freeze if taking the PM lock fails.
          */
-        while (!down_read_trylock(&nvkms_pm_lock)) {
+        while (NV_TRUE) {
+            if (down_read_trylock(&nvkms_pm_lock)) {
+                if (!nvkms_pm_blocked(NV_TRUE /* kernel_client */)) {
+                    break;
+                }
+                up_read(&nvkms_pm_lock);
+            }
             try_to_freeze();
             cond_resched();
         }
@@ -637,13 +705,30 @@ static inline void nvkms_read_unlock_pm_lock(void)
     up_read(&nvkms_pm_lock);
 }
 
-static inline void nvkms_write_lock_pm_lock(void)
+static void nvkms_set_system_suspended(NvBool suspended)
 {
     down_write(&nvkms_pm_lock);
+    WARN_ON(nvkms_system_suspended == suspended);
+    WRITE_ONCE(nvkms_system_suspended, suspended);
+    up_write(&nvkms_pm_lock);
+
+    wake_up_all(&nvkms_pm_wait_queue);
 }
 
-static inline void nvkms_write_unlock_pm_lock(void)
+static void nvkms_begin_removal(void)
 {
+    down_write(&nvkms_pm_lock);
+    WRITE_ONCE(nvkms_num_removals, nvkms_num_removals + 1);
+    up_write(&nvkms_pm_lock);
+
+    wake_up_all(&nvkms_pm_wait_queue);
+}
+
+static void nvkms_end_removal(void)
+{
+    down_write(&nvkms_pm_lock);
+    WARN_ON(nvkms_num_removals == 0);
+    WRITE_ONCE(nvkms_num_removals, nvkms_num_removals - 1);
     up_write(&nvkms_pm_lock);
 }
 
@@ -867,7 +952,7 @@ static void nvkms_suspend(NvU32 gpuId)
     nvKmsKapiSuspendResume(NV_TRUE /* suspend */);
 
     if (gpuId == 0) {
-        nvkms_write_lock_pm_lock();
+        nvkms_set_system_suspended(NV_TRUE);
     }
 
     down(&nvkms_lock);
@@ -882,7 +967,7 @@ static void nvkms_resume(NvU32 gpuId)
     up(&nvkms_lock);
 
     if (gpuId == 0) {
-        nvkms_write_unlock_pm_lock();
+        nvkms_set_system_suspended(NV_FALSE);
     }
 
     nvKmsKapiSuspendResume(NV_FALSE /* suspend */);
@@ -890,7 +975,11 @@ static void nvkms_resume(NvU32 gpuId)
 
 static void nvkms_remove(NvU32 gpuId)
 {
+    nvkms_begin_removal();
+
     nvKmsKapiRemove(gpuId);
+
+    nvkms_end_removal();
 
     // Eventually, this function should also terminate all NVKMS clients and
     // free the NVDevEvoRec. Until that is implemented, all NVKMS clients must
@@ -1447,6 +1536,8 @@ static struct nvkms_per_open *nvkms_open_common(enum NvKmsClientType type,
 {
     struct nvkms_per_open *popen = NULL;
 
+    lockdep_assert_held_read(&nvkms_pm_lock);
+
     popen = nvkms_alloc(sizeof(*popen), NV_TRUE);
 
     if (popen == NULL) {
@@ -1498,6 +1589,8 @@ failed:
 
 static void nvkms_close_pm_locked(struct nvkms_per_open *popen)
 {
+    lockdep_assert_held_read(&nvkms_pm_lock);
+
     /*
      * Don't use down_interruptible(): we need to free resources
      * during close, so we have no choice but to wait to take the
@@ -1576,6 +1669,8 @@ static int nvkms_ioctl_common
 )
 {
     NvBool ret;
+
+    lockdep_assert_held_read(&nvkms_pm_lock);
 
     if (interruptible) {
         int status = down_interruptible(&nvkms_lock);
@@ -1715,7 +1810,7 @@ void nvkms_sema_up(nvkms_sema_handle_t *sema)
 #if defined(CONFIG_PROC_FS)
 
 #define NV_DEFINE_SINGLE_NVKMS_PROCFS_FILE(name) \
-    NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY(name, nvkms_pm_lock)
+    NV_DEFINE_SINGLE_PROCFS_FILE_READ_ONLY_WITHOUT_LOCK(name)
 
 #define NVKMS_PROCFS_FOLDER "driver/nvidia-modeset"
 
@@ -1743,9 +1838,17 @@ static int nv_procfs_read_nvkms_proc(struct seq_file *s, void *arg)
     buffer = nvkms_alloc(NVKMS_PROCFS_STRING_SIZE, NV_TRUE);
 
     if (buffer != NULL) {
-        int status = down_interruptible(&nvkms_lock);
+        int status = nvkms_read_lock_pm_lock_interruptible();
 
         if (status != 0) {
+            nvkms_free(buffer, NVKMS_PROCFS_STRING_SIZE);
+            return status;
+        }
+
+        status = down_interruptible(&nvkms_lock);
+
+        if (status != 0) {
+            nvkms_read_unlock_pm_lock();
             nvkms_free(buffer, NVKMS_PROCFS_STRING_SIZE);
             return status;
         }
@@ -1753,6 +1856,7 @@ static int nv_procfs_read_nvkms_proc(struct seq_file *s, void *arg)
         func(s, buffer, NVKMS_PROCFS_STRING_SIZE, &nv_procfs_out_string);
 
         up(&nvkms_lock);
+        nvkms_read_unlock_pm_lock();
 
         nvkms_free(buffer, NVKMS_PROCFS_STRING_SIZE);
     }
@@ -1996,7 +2100,7 @@ static int nvkms_open(struct inode *inode, struct file *filp)
 {
     int status;
 
-    status = nv_down_read_interruptible(&nvkms_pm_lock);
+    status = nvkms_read_lock_pm_lock_interruptible();
     if (status != 0) {
         return status;
     }
@@ -2056,7 +2160,7 @@ static int nvkms_ioctl(struct inode *inode, struct file *filp,
         return -EFAULT;
     }
 
-    status = nv_down_read_interruptible(&nvkms_pm_lock);
+    status = nvkms_read_lock_pm_lock_interruptible();
     if (status != 0) {
         return status;
     }
