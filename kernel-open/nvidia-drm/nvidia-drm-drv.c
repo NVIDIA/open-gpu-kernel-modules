@@ -1014,11 +1014,15 @@ static int nv_drm_dev_load(struct drm_device *dev)
 #endif
 
     /*
-     * Trigger hot-plug processing, to update connection status of
-     * all HPD supported connectors.
+     * Trigger hot-plug processing BEFORE seamless CRTC adoption so connector
+     * EDID and NVKMS display modepools (e.g. EDID-only high-refresh modes)
+     * are populated before nv_drm_adopt_inherited_modes() validates modes.
      */
-
     drm_helper_hpd_irq_event(dev);
+
+    if (nv_drm_seamless_kexec_display_module_param) {
+        nv_drm_adopt_inherited_modes(nv_dev);
+    }
 
     /* Enable event handling */
 
@@ -1034,11 +1038,27 @@ static int nv_drm_dev_load(struct drm_device *dev)
     return 0;
 }
 
+static void nv_drm_arm_seamless_kexec_unload(struct nv_drm_device *nv_dev)
+{
+    if (!nv_drm_seamless_kexec_quiesce_armed() || nv_dev == NULL) {
+        return;
+    }
+
+    nv_dev->seamlessKexecUnloading = NV_TRUE;
+    if (nvKmsSeamless != NULL && nvKmsSeamless->kexecQuiesce != NULL) {
+        NV_DRM_DEV_LOG_INFO(
+            nv_dev,
+            "Seamless kexec handover armed: skipping CRTC/plane shutdown on unload");
+        nvKmsSeamless->kexecQuiesce();
+    }
+}
+
 static void nv_drm_dev_unload(struct drm_device *dev)
 {
     struct NvKmsKapiDevice *pDevice = NULL;
 
     struct nv_drm_device *nv_dev = to_nv_device(dev);
+    const bool seamless_quiesce = nv_drm_seamless_kexec_quiesce_armed();
 
     NV_DRM_DEV_LOG_INFO(nv_dev, "Unloading driver");
 
@@ -1048,12 +1068,23 @@ static void nv_drm_dev_unload(struct drm_device *dev)
 
     /* Release modeset ownership if fbdev is enabled */
 
+    if (seamless_quiesce) {
+        nv_drm_arm_seamless_kexec_unload(nv_dev);
+        nv_drm_drain_pending_flips(nv_dev, true);
+    }
+
 #if defined(NV_DRM_FBDEV_AVAILABLE)
     if (nv_dev->hasFramebufferConsole) {
-        drm_atomic_helper_shutdown(dev);
+        if (!seamless_quiesce) {
+            drm_atomic_helper_shutdown(dev);
+        }
         nvKms->releaseOwnership(nv_dev->pDevice);
     }
 #endif
+
+    if (seamless_quiesce) {
+        nv_drm_detach_states_for_seamless_unload(nv_dev);
+    }
 
     mutex_lock(&nv_dev->lock);
 
@@ -1076,17 +1107,29 @@ static void nv_drm_dev_unload(struct drm_device *dev)
 
     drm_kms_helper_poll_fini(dev);
 
+    if (!nvKms->declareEventInterest(nv_dev->pDevice, 0x0)) {
+        NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to stop event listening");
+    }
+
+    /*
+     * Drain any straggler flips before turning vblank off so flip completion
+     * balances drm_crtc_vblank_put() cleanly, then disable vblank on every
+     * CRTC, stop vblank_worker, and synchronously unregister all NVKMS vblank
+     * callbacks before destroying CRTCs.
+     */
+    nv_drm_drain_pending_flips(nv_dev, false);
+
+    nv_drm_crtc_disable_vblanks_for_unload(nv_dev);
+
     if (nv_drm_vblank_module_param) {
         nv_drm_workthread_shutdown(&nv_dev->vblank_worker);
     }
 
+    nv_drm_crtc_unregister_vblanks_sync(nv_dev);
+
     /* Clean up mode configuration */
 
     drm_mode_config_cleanup(dev);
-
-    if (!nvKms->declareEventInterest(nv_dev->pDevice, 0x0)) {
-        NV_DRM_DEV_LOG_ERR(nv_dev, "Failed to stop event listening");
-    }
 
     nv_free_drm_lut_surface_pool(nv_dev);
 
@@ -1194,31 +1237,40 @@ void nv_drm_master_drop(struct drm_device *dev, struct drm_file *file_priv)
     nv_drm_revoke_sub_ownership(dev);
 
     if (!nv_dev->hasFramebufferConsole) {
-        int err;
+        if (!nv_drm_seamless_kexec_quiesce_armed()) {
+            int err;
 
-        /*
-         * After dropping nvkms modeset onwership, it is not guaranteed that drm
-         * and nvkms modeset state will remain in sync.  Therefore, disable all
-         * outputs and crtcs before dropping nvkms modeset ownership.
-         *
-         * First disable all active outputs atomically and then disable each
-         * crtc one by one, there is not helper function available to disable
-         * all crtcs atomically.
-         */
+            /*
+             * After dropping nvkms modeset onwership, it is not guaranteed that drm
+             * and nvkms modeset state will remain in sync.  Therefore, disable all
+             * outputs and crtcs before dropping nvkms modeset ownership.
+             *
+             * First disable all active outputs atomically and then disable each
+             * crtc one by one, there is not helper function available to disable
+             * all crtcs atomically.
+             */
 
-        drm_modeset_lock_all(dev);
+            drm_modeset_lock_all(dev);
 
-        if ((err = nv_drm_atomic_helper_disable_all(
-                dev,
-                dev->mode_config.acquire_ctx)) != 0) {
+            if ((err = nv_drm_atomic_helper_disable_all(
+                    dev,
+                    dev->mode_config.acquire_ctx)) != 0) {
 
-            NV_DRM_DEV_LOG_ERR(
+                NV_DRM_DEV_LOG_ERR(
+                    nv_dev,
+                    "nv_drm_atomic_helper_disable_all failed with error code %d !",
+                    err);
+            }
+
+            drm_modeset_unlock_all(dev);
+        } else {
+            if (nvKmsSeamless != NULL && nvKmsSeamless->kexecQuiesce != NULL) {
+                nvKmsSeamless->kexecQuiesce();
+            }
+            NV_DRM_DEV_LOG_INFO(
                 nv_dev,
-                "nv_drm_atomic_helper_disable_all failed with error code %d !",
-                err);
+                "Seamless kexec handover armed: preserving active outputs on master drop");
         }
-
-        drm_modeset_unlock_all(dev);
 
         nvKms->releaseOwnership(nv_dev->pDevice);
     } else {
@@ -1545,6 +1597,7 @@ static int nv_drm_grant_sub_ownership(struct drm_device *dev,
      * When creating an ownership grant, shut down all heads and disable flip
      * notifications.
      */
+    nv_dev->hasInheritedActiveHeads = NV_FALSE;
     ret = nv_drm_atomic_helper_disable_all(dev, pctx);
     if (ret != 0) {
         NV_DRM_DEV_LOG_ERR(
@@ -2280,13 +2333,21 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
                 NV_DRM_DEV_LOG_INFO(nv_dev, "Invalid framebuffer console info");
             }
         }
-        #if defined(NV_DRM_CLIENT_AVAILABLE)
-        drm_client_setup(dev, NULL);
-        #elif defined(NV_DRM_FBDEV_TTM_AVAILABLE)
-        drm_fbdev_ttm_setup(dev, 32);
-        #elif defined(NV_DRM_FBDEV_GENERIC_AVAILABLE)
-        drm_fbdev_generic_setup(dev, 32);
-        #endif
+
+        if (!(nv_drm_seamless_kexec_display_module_param &&
+              nv_dev->hasInheritedActiveHeads)) {
+            #if defined(NV_DRM_CLIENT_AVAILABLE)
+            drm_client_setup(dev, NULL);
+            #elif defined(NV_DRM_FBDEV_TTM_AVAILABLE)
+            drm_fbdev_ttm_setup(dev, 32);
+            #elif defined(NV_DRM_FBDEV_GENERIC_AVAILABLE)
+            drm_fbdev_generic_setup(dev, 32);
+            #endif
+        } else {
+            NV_DRM_DEV_LOG_INFO(
+                nv_dev,
+                "Seamless kexec takeover: evicted conflicting boot framebuffer and skipped fbdev console takeover");
+        }
 
         /*
          * The fbdev setup functions above may override the
@@ -2400,6 +2461,7 @@ void nv_drm_remove(NvU32 gpuId)
 
     if (nv_dev) {
         NV_DRM_DEV_LOG_INFO(nv_dev, "Removing device");
+        nv_drm_arm_seamless_kexec_unload(nv_dev);
         drm_dev_unplug(nv_dev->dev);
         nv_drm_dev_destroy(nv_dev);
     }
@@ -2413,6 +2475,7 @@ void nv_drm_remove_devices(void)
     struct nv_drm_device *nv_dev;
 
     while ((nv_dev = nv_drm_pop_device())) {
+        nv_drm_arm_seamless_kexec_unload(nv_dev);
         drm_dev_unregister(nv_dev->dev);
         nv_drm_dev_destroy(nv_dev);
     }
@@ -2501,12 +2564,16 @@ void nv_drm_suspend_resume(NvBool suspend)
         }
 
         if (suspend) {
+            nv_dev->inSuspend = NV_TRUE;
             drm_kms_helper_poll_disable(dev);
 #if defined(NV_DRM_FBDEV_AVAILABLE)
             drm_fb_helper_set_suspend_unlocked(dev->fb_helper, 1);
 #endif
-            drm_mode_config_reset(dev);
+            if (!nv_drm_seamless_kexec_quiesce_armed()) {
+                drm_mode_config_reset(dev);
+            }
         } else {
+            nv_dev->inSuspend = NV_FALSE;
 #if defined(NV_DRM_FBDEV_AVAILABLE)
             drm_fb_helper_set_suspend_unlocked(dev->fb_helper, 0);
 #endif

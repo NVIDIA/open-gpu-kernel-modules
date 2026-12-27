@@ -87,6 +87,7 @@ void nvKmsModuleUnload(void);
 
 void nvKmsSuspend(NvU32 gpuId);
 void nvKmsResume(NvU32 gpuId);
+void nvKmsSeamlessKexecQuiesce(NvBool enable);
 
 void nvKmsGetProcFiles(const nvkms_procfs_file_t **ppProcFiles);
 
@@ -101,6 +102,11 @@ void nvKmsKapiHandleEventQueueChange
 NvBool nvKmsKapiGetFunctionsTableInternal
 (
     struct NvKmsKapiFunctionsTable *funcsTable
+);
+
+NvBool nvKmsKapiGetSeamlessKexecFunctionsTableInternal
+(
+    struct NvKmsKapiSeamlessKexecFunctionsTable *funcsTable
 );
 
 void nvKmsKapiSuspendResume(NvBool suspend);

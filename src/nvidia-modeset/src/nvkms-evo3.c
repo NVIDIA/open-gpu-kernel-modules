@@ -1449,7 +1449,25 @@ void nvEvoInitWindowMappingC5(const NVDispEvoRec *pDispEvo,
 
     // Set window usage bounds
     for (win = 0; win < pDevEvo->numWindows; win++) {
-        NvU32 bounds = nvEvoGetDefaultWindowUsageBoundsC5(pDevEvo, win);
+        NvU32 ownerHead = GetWindowOwnerHead(pDevEvo, win);
+        NvU32 bounds;
+
+        /*
+         * Under seamless kexec takeover, active inherited heads are still
+         * scanning out live surfaces on their already-aligned windows. Do not
+         * zero FORMAT_USAGE_BOUNDS for an active window in this Core update
+         * (which may be kicked off during an unrelated head's incompatible
+         * shutdown while this head stays lit); subsequent modeset/flip/blank
+         * paths program that window's bounds atomically with its surface.
+         */
+        if (pDevEvo->seamlessKexecInherited &&
+            !pModesetUpdateState->windowMappingChanged &&
+            ownerHead < pDevEvo->numHeads &&
+            nvHeadIsActive(pDispEvo, ownerHead)) {
+            continue;
+        }
+
+        bounds = nvEvoGetDefaultWindowUsageBoundsC5(pDevEvo, win);
 
         bounds |=
             DRF_DEF(C57D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _INPUT_SCALER_TAPS, _TAPS_2) |
@@ -1461,6 +1479,765 @@ void nvEvoInitWindowMappingC5(const NVDispEvoRec *pDispEvo,
         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(win), 1);
         nvDmaSetEvoMethodData(pChannel, 0);
     }
+}
+
+static NvBool WaitCoreIdleForArmedRead3(NVDevEvoPtr pDevEvo, NvU32 head)
+{
+    const NvU32 timeout = 100000; /* 100 ms, matching EvoInitWindowMapping3 */
+    NvU64 startTime = 0;
+
+    if (pDevEvo == NULL || pDevEvo->core == NULL ||
+        pDevEvo->numSubDevices == 0 || pDevEvo->pSubDevices[0] == NULL ||
+        pDevEvo->pSubDevices[0]->pCoreDma == NULL ||
+        pDevEvo->coreChannelDma.dmaArmedSize < 0x4000) {
+        return FALSE;
+    }
+
+    if (pDevEvo->hal != NULL && pDevEvo->hal->IsChannelIdle != NULL) {
+        do {
+            NvBool isIdle = FALSE;
+            if (!pDevEvo->hal->IsChannelIdle(pDevEvo, pDevEvo->core, 0, &isIdle)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                            "Seamless kexec takeover: failed querying core idle state on head %u",
+                            head);
+                return FALSE;
+            }
+            if (isIdle) {
+                break;
+            }
+            if (nvExceedsTimeoutUSec(pDevEvo, &startTime, timeout)) {
+                nvEvoLogDev(pDevEvo, EVO_LOG_WARN,
+                            "Seamless kexec takeover: timed out waiting for core idle on head %u",
+                            head);
+                return FALSE;
+            }
+        } while (TRUE);
+    }
+
+    return TRUE;
+}
+
+static NvBool DecodeSorProtocol3(NvU32 hwProtocol,
+                                 enum nvKmsTimingsProtocol *pProtocol)
+{
+    switch (hwProtocol) {
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_A:
+        *pProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
+        return TRUE;
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_SINGLE_TMDS_B:
+        *pProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_B;
+        return TRUE;
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_DUAL_TMDS:
+        *pProtocol = NVKMS_PROTOCOL_SOR_DUAL_TMDS;
+        return TRUE;
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_DP_A:
+        *pProtocol = NVKMS_PROTOCOL_SOR_DP_A;
+        return TRUE;
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_DP_B:
+        *pProtocol = NVKMS_PROTOCOL_SOR_DP_B;
+        return TRUE;
+    case NVC37D_SOR_SET_CONTROL_PROTOCOL_LVDS_CUSTOM:
+        *pProtocol = NVKMS_PROTOCOL_SOR_LVDS_CUSTOM;
+        return TRUE;
+    case NVC67D_SOR_SET_CONTROL_PROTOCOL_HDMI_FRL:
+        *pProtocol = NVKMS_PROTOCOL_SOR_HDMI_FRL;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static enum nvKmsPixelDepth DecodePixelDepth3(NvU32 ctrlOrRaw)
+{
+    switch (DRF_VAL(C37D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH, ctrlOrRaw)) {
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_16_422:
+        return NVKMS_PIXEL_DEPTH_16_422;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_18_444:
+        return NVKMS_PIXEL_DEPTH_18_444;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_20_422:
+        return NVKMS_PIXEL_DEPTH_20_422;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_24_422:
+        return NVKMS_PIXEL_DEPTH_24_422;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_30_444:
+        return NVKMS_PIXEL_DEPTH_30_444;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_36_444:
+        return NVKMS_PIXEL_DEPTH_36_444;
+    case NVC37D_HEAD_SET_CONTROL_OUTPUT_RESOURCE_PIXEL_DEPTH_BPP_24_444:
+    default:
+        return NVKMS_PIXEL_DEPTH_24_444;
+    }
+}
+
+NvBool nvEvoFindArmedSorForHead3(NVDevEvoPtr pDevEvo,
+                                 NvU32 head,
+                                 NvU32 *pSorIndex,
+                                 enum nvKmsTimingsProtocol *pProtocol)
+{
+    const void *pCoreDma;
+    const NvU32 maxSors = NV_MIN(NV0073_CTRL_CMD_DFP_ASSIGN_SOR_MAX_SORS,
+                                 NV_EVO_MAX_ORS);
+    NvU32 sor;
+
+    if (head >= NV_MAX_HEADS || !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+
+    for (sor = 0; sor < maxSors; sor++) {
+        NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_SOR_SET_CONTROL(sor));
+        NvU32 ownerMask;
+
+        if (data == 0xFFFFFFFFU) {
+            continue;
+        }
+
+        ownerMask = DRF_VAL(C37D, _SOR_SET_CONTROL, _OWNER_MASK, data);
+        if ((ownerMask & NVBIT(head)) != 0) {
+            if (pSorIndex != NULL) {
+                *pSorIndex = sor;
+            }
+            if (pProtocol != NULL) {
+                enum nvKmsTimingsProtocol decoded = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
+                if (DecodeSorProtocol3(
+                        DRF_VAL(C37D, _SOR_SET_CONTROL, _PROTOCOL, data),
+                        &decoded)) {
+                    *pProtocol = decoded;
+                }
+            }
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+NVEvoMergeMode nvEvoReadArmedHeadMergeMode3(NVDevEvoPtr pDevEvo, NvU32 head)
+{
+    const void *pCoreDma;
+    NvU32 raw;
+
+    if (pDevEvo == NULL || pDevEvo->hal == NULL ||
+        !pDevEvo->hal->caps.supportsMergeMode ||
+        head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return NV_EVO_MERGE_MODE_DISABLED;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    raw = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RG_MERGE(head));
+    if (raw == 0xFFFFFFFFU) {
+        return NV_EVO_MERGE_MODE_DISABLED;
+    }
+
+    switch (DRF_VAL(C57D, _HEAD_SET_RG_MERGE, _MODE, raw)) {
+    case NVC57D_HEAD_SET_RG_MERGE_MODE_MASTER:
+        return NV_EVO_MERGE_MODE_PRIMARY;
+    case NVC57D_HEAD_SET_RG_MERGE_MODE_SLAVE:
+        return NV_EVO_MERGE_MODE_SECONDARY;
+    case NVC57D_HEAD_SET_RG_MERGE_MODE_SETUP:
+        return NV_EVO_MERGE_MODE_SETUP;
+    case NVC57D_HEAD_SET_RG_MERGE_MODE_DISABLE:
+    default:
+        return NV_EVO_MERGE_MODE_DISABLED;
+    }
+}
+
+void nvEvoPopulateInheritedMergeHeadControl3(NVDevEvoPtr pDevEvo,
+                                             NvU32 sd,
+                                             NvU32 primaryHead,
+                                             NvU32 secondaryHead)
+{
+    NVEvoHeadControl *pPrimaryHC;
+    NVEvoHeadControl *pSecondaryHC;
+    NvU32 lockoutWindow = 2;
+
+    if (pDevEvo == NULL || pDevEvo->gpus == NULL ||
+        sd >= pDevEvo->numSubDevices ||
+        primaryHead >= pDevEvo->numHeads ||
+        secondaryHead >= pDevEvo->numHeads) {
+        return;
+    }
+
+    if (WaitCoreIdleForArmedRead3(pDevEvo, secondaryHead)) {
+        const void *pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+        NvU32 ctrlRaw = nvDmaLoadPioMethod(pCoreDma,
+                                           NVC37D_HEAD_SET_CONTROL(secondaryHead));
+        if (ctrlRaw != 0xFFFFFFFFU) {
+            NvU32 hwLockout = DRF_VAL(C37D, _HEAD_SET_CONTROL,
+                                      _SLAVE_LOCKOUT_WINDOW, ctrlRaw);
+            if (hwLockout != 0) {
+                lockoutWindow = hwLockout;
+            }
+        }
+    }
+
+    pPrimaryHC = &pDevEvo->gpus[sd].headControl[primaryHead];
+    pPrimaryHC->mergeMode = TRUE;
+    pPrimaryHC->serverLock = NV_EVO_RASTER_LOCK;
+    pPrimaryHC->serverLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
+    pPrimaryHC->setLockOffsetX = TRUE;
+    pPrimaryHC->crashLockUnstallMode = FALSE;
+    pPrimaryHC->stereoLocked = FALSE;
+    pPrimaryHC->flipLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
+    pPrimaryHC->flipLock = TRUE;
+
+    pSecondaryHC = &pDevEvo->gpus[sd].headControl[secondaryHead];
+    pSecondaryHC->mergeMode = TRUE;
+    pSecondaryHC->clientLock = NV_EVO_RASTER_LOCK;
+    pSecondaryHC->clientLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
+    pSecondaryHC->clientLockoutWindow = lockoutWindow;
+    pSecondaryHC->stereoLocked = FALSE;
+    pSecondaryHC->flipLockPin = NV_EVO_LOCK_PIN_INTERNAL(primaryHead);
+    pSecondaryHC->flipLock = TRUE;
+}
+
+NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
+                               NvU32 head,
+                               NvU32 *pStallLockRaw,
+                               NvU32 *pDispRateRaw,
+                               NvU32 *pDscCtrlRaw,
+                               NvU32 *pHeadCtrlRaw,
+                               NvBool *pVrrStallActive,
+                               NvBool *pCrashLockUnstall)
+{
+    const void *pCoreDma;
+    NvU32 stallRaw, rateRaw, dscRaw, ctrlRaw;
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    stallRaw = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_STALL_LOCK(head));
+    rateRaw  = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_DISPLAY_RATE(head));
+    dscRaw   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_DSC_CONTROL(head));
+    ctrlRaw  = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_CONTROL(head));
+
+    if (stallRaw == 0xFFFFFFFFU || rateRaw == 0xFFFFFFFFU ||
+        ctrlRaw == 0xFFFFFFFFU) {
+        return FALSE;
+    }
+
+    if (pStallLockRaw != NULL) {
+        *pStallLockRaw = stallRaw;
+    }
+    if (pDispRateRaw != NULL) {
+        *pDispRateRaw = rateRaw;
+    }
+    if (pDscCtrlRaw != NULL) {
+        *pDscCtrlRaw = (dscRaw == 0xFFFFFFFFU) ? 0U : dscRaw;
+    }
+    if (pHeadCtrlRaw != NULL) {
+        *pHeadCtrlRaw = ctrlRaw;
+    }
+    if (pVrrStallActive != NULL) {
+        *pVrrStallActive =
+            (DRF_VAL(C37D, _HEAD_SET_STALL_LOCK, _ENABLE, stallRaw) !=
+                NVC37D_HEAD_SET_STALL_LOCK_ENABLE_FALSE) ||
+            (DRF_VAL(C37D, _HEAD_SET_DISPLAY_RATE, _RUN_MODE, rateRaw) !=
+                NVC37D_HEAD_SET_DISPLAY_RATE_RUN_MODE_CONTINUOUS);
+    }
+    if (pCrashLockUnstall != NULL) {
+        *pCrashLockUnstall =
+            (DRF_VAL(C37D, _HEAD_SET_STALL_LOCK, _UNSTALL_MODE, stallRaw) ==
+                NVC37D_HEAD_SET_STALL_LOCK_UNSTALL_MODE_CRASH_LOCK);
+    }
+
+    return TRUE;
+}
+
+void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NVDispHeadStateEvoRec *pHeadState)
+{
+    NvU32 procAmpRaw;
+    NvU32 hwColorSpace, hwDynRange, hwChromaLpf;
+
+    if (pHeadState == NULL) {
+        return;
+    }
+
+    /* Default to neutral saturation (DVC=0 -> satCos=1024) and full-range RGB
+     * so EvoSetOCsc0C5() never multiplies chroma by zero on an inherited head. */
+    pHeadState->procAmp.satCos = 1024;
+    pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_RGB;
+    pHeadState->procAmp.colorRange = NVT_COLOR_RANGE_FULL;
+    pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_RGB;
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    procAmpRaw = nvDmaLoadPioMethod(pDevEvo->pSubDevices[0]->pCoreDma,
+                                    NVC57D_HEAD_SET_PROCAMP(head));
+    if (procAmpRaw == 0xFFFFFFFFU) {
+        return;
+    }
+
+    hwColorSpace = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _COLOR_SPACE, procAmpRaw);
+    hwDynRange   = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _DYNAMIC_RANGE, procAmpRaw);
+    hwChromaLpf  = DRF_VAL(C57D, _HEAD_SET_PROCAMP, _CHROMA_LPF, procAmpRaw);
+
+    switch (hwColorSpace) {
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_601:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_601;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_709:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_YUV_709;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_YUV_2020:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_BT2020YCC;
+        break;
+    case NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_RGB:
+    default:
+        pHeadState->procAmp.colorimetry = NVT_COLORIMETRY_RGB;
+        break;
+    }
+
+    pHeadState->procAmp.colorRange =
+        (hwDynRange == NVC57D_HEAD_SET_PROCAMP_DYNAMIC_RANGE_CEA) ?
+            NVT_COLOR_RANGE_LIMITED : NVT_COLOR_RANGE_FULL;
+
+    if (hwChromaLpf == NVC57D_HEAD_SET_PROCAMP_CHROMA_LPF_ENABLE) {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr420;
+    } else if (hwColorSpace != NVC57D_HEAD_SET_PROCAMP_COLOR_SPACE_RGB) {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_YCbCr444;
+    } else {
+        pHeadState->procAmp.colorFormat = NVT_COLOR_FORMAT_RGB;
+    }
+}
+
+void nvEvoReadArmedHeadCtxDmas3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NvU32 *pOlutCtxDma,
+                                NvU32 *pCursorCtxDma)
+{
+    const void *pCoreDma;
+    NvU32 olut = 0, cursor = 0;
+
+    if (pOlutCtxDma != NULL) {
+        *pOlutCtxDma = 0;
+    }
+    if (pCursorCtxDma != NULL) {
+        *pCursorCtxDma = 0;
+    }
+
+    if (pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    olut = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTEXT_DMA_OLUT(head));
+    cursor = nvDmaLoadPioMethod(pCoreDma,
+                                NVC37D_HEAD_SET_CONTEXT_DMA_CURSOR(head, 0));
+
+    if (pOlutCtxDma != NULL && olut != 0xFFFFFFFFU) {
+        *pOlutCtxDma = olut;
+    }
+    if (pCursorCtxDma != NULL && cursor != 0xFFFFFFFFU) {
+        *pCursorCtxDma = cursor;
+    }
+}
+
+void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
+                             NvU32 head,
+                             const char *tag)
+{
+    NVDevEvoPtr pDevEvo;
+    const void *pCoreDma;
+    NvU32 procamp, olutDma, olutCtrl;
+    NvU32 ocsc0Ctrl, ocsc0C00;
+    NvU32 raster, pclk, headCtrl, merge, dsc;
+    NvU32 win = 0xFFFFFFFFU, winCtrl = 0, fmtBounds = 0, winBounds = 0;
+    NvU32 sorIdx = NV_INVALID_OR, sorCtrl = 0;
+
+    if (pDispEvo == NULL || pDispEvo->pDevEvo == NULL ||
+        head >= pDispEvo->pDevEvo->numHeads) {
+        return;
+    }
+
+    pDevEvo = pDispEvo->pDevEvo;
+    if (!WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return;
+    }
+
+    pCoreDma  = pDevEvo->pSubDevices[0]->pCoreDma;
+    procamp   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_PROCAMP(head));
+    olutDma   = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTEXT_DMA_OLUT(head));
+    olutCtrl  = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OLUT_CONTROL(head));
+    ocsc0Ctrl = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC0CONTROL(head));
+    ocsc0C00  = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC0COEFFICIENT_C00(head));
+    raster    = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SIZE(head));
+    pclk      = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head));
+    headCtrl  = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_CONTROL(head));
+    merge     = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_RG_MERGE(head));
+    dsc       = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_DSC_CONTROL(head));
+
+    if (nvEvoFindArmedSorForHead3(pDevEvo, head, &sorIdx, NULL) &&
+        sorIdx != NV_INVALID_OR) {
+        sorCtrl = nvDmaLoadPioMethod(pCoreDma, NVC37D_SOR_SET_CONTROL(sorIdx));
+    }
+
+    if (pDevEvo->head[head].numLayers > NVKMS_MAIN_LAYER &&
+        pDevEvo->head[head].layer[NVKMS_MAIN_LAYER] != NULL) {
+        win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(
+            pDevEvo->head[head].layer[NVKMS_MAIN_LAYER]->channelMask);
+        if (win < pDevEvo->numWindows) {
+            winCtrl = nvDmaLoadPioMethod(pCoreDma,
+                NVC37D_WINDOW_SET_CONTROL(win));
+            fmtBounds = nvDmaLoadPioMethod(pCoreDma,
+                NVC37D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(win));
+            winBounds = nvDmaLoadPioMethod(pCoreDma,
+                NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win));
+        }
+    }
+
+    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                 "Seamless kexec diag [%s]: head=%u sorCtrl=0x%x raster=0x%x pclk=0x%x hCtrl=0x%x merge=0x%x dsc=0x%x olut_dma=0x%x olut_ctrl=0x%x ocsc0=0x%x c00=0x%x procamp=0x%x win=%u wCtrl=0x%x fmtB=0x%x winB=0x%x",
+                 tag ? tag : "?",
+                 head, sorCtrl, raster, pclk, headCtrl, merge, dsc,
+                 olutDma, olutCtrl, ocsc0Ctrl, ocsc0C00, procamp,
+                 win, winCtrl, fmtBounds, winBounds);
+}
+
+static inline void SyncCoreMethodFromArmed3(const void *pCoreDma,
+                                            NVEvoChannelPtr pChannel,
+                                            NvU32 methodOff,
+                                            NvBool skipZero)
+{
+    const NvU32 val = nvDmaLoadPioMethod(pCoreDma, methodOff);
+    if (val == 0xFFFFFFFFU) {
+        return;
+    }
+    if (skipZero && val == 0) {
+        return;
+    }
+    nvDmaSetStartEvoMethod(pChannel, methodOff, 1);
+    nvDmaSetEvoMethodData(pChannel, val);
+}
+
+/*
+ * Allocating a fresh Core channel on Boot 0 resets the hardware ASSEMBLY state
+ * cache to power-on defaults (SOR_SET_CONTROL=0, WINDOW_SET_CONTROL=OWNER_NONE,
+ * WINDOW_USAGE_BOUNDS=0x100000 with MAX_PIXELS_FETCHED_PER_LINE=0, raster=0)
+ * while ARMED continues scanning out the pre-kexec frames. Mirror all active
+ * non-CTXDMA Core state from ARMED into ASSEMBLY before the first seamless
+ * Core UPDATE so the update only latches Boot 0's OLUT and never blanks heads.
+ */
+NvBool nvEvoSyncCoreAssyFromArmed3(NVDevEvoPtr pDevEvo,
+                                   NVDispEvoPtr pDispEvo,
+                                   NVEvoUpdateState *updateState)
+{
+    const void *pCoreDma;
+    NVEvoChannelPtr pChannel;
+    const NvU32 maxSors = NV_MIN(NV0073_CTRL_CMD_DFP_ASSIGN_SOR_MAX_SORS,
+                                 NV_EVO_MAX_ORS);
+    const NvBool hasC6 =
+        (pDevEvo != NULL &&
+         pDevEvo->coreChannelDma.coreChannelClass >= NVC67D_CORE_CHANNEL_DMA);
+    NvU32 sor, win, head;
+
+    if (pDevEvo == NULL || pDispEvo == NULL || pDevEvo->core == NULL ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, 0)) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+    pChannel = pDevEvo->core;
+    nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
+    SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_SET_CONTROL, FALSE);
+
+    for (sor = 0; sor < maxSors; sor++) {
+        const NvU32 sorCtrl = nvDmaLoadPioMethod(pCoreDma, NVC37D_SOR_SET_CONTROL(sor));
+        if (sorCtrl == 0xFFFFFFFFU ||
+            DRF_VAL(C37D, _SOR_SET_CONTROL, _OWNER_MASK, sorCtrl) == 0) {
+            continue;
+        }
+        nvDmaSetStartEvoMethod(pChannel, NVC37D_SOR_SET_CONTROL(sor), 1);
+        nvDmaSetEvoMethodData(pChannel, sorCtrl);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_SOR_SET_CUSTOM_REASON(sor), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_SOR_SET_SW_SPARE_A(sor), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_SOR_SET_SW_SPARE_B(sor), TRUE);
+    }
+
+    for (win = 0; win < pDevEvo->numWindows; win++) {
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_WINDOW_SET_CONTROL(win), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(win), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS(win), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_WINDOW_SET_MAX_INPUT_SCALE_FACTOR(win), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_WINDOW_SET_WINDOW_USAGE_BOUNDS(win), FALSE);
+    }
+
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        NvU32 ocsc1Ctrl, dscCtrl;
+
+        if (!nvHeadIsActive(pDispEvo, head)) {
+            continue;
+        }
+
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_PROCAMP(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_CONTROL(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_PIXEL_REORDER_CONTROL(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_CONTROL_OUTPUT_SCALER(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_DITHER_CONTROL(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_DISPLAY_ID(head, 0), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_DISPLAY_ID(head, 1), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_MAX_OUTPUT_SCALE_FACTOR(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_HEAD_USAGE_BOUNDS(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_STALL_LOCK(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_LOCK_OFFSET(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_LOCK_CHAIN(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_VIEWPORT_POINT_IN(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_VIEWPORT_SIZE_IN(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_VIEWPORT_SIZE_OUT(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_VIEWPORT_POINT_OUT_ADJUST(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_RASTER_SIZE(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_RASTER_SYNC_END(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_RASTER_BLANK_END(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_RASTER_BLANK_START(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_OVERSCAN_COLOR(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC37D_HEAD_SET_FRAME_PACKED_VACTIVE_COLOR(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_HDMI_CTRL(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_PRESENT_CONTROL(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_SW_SPARE_A(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_SW_SPARE_B(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_SW_SPARE_C(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_SW_SPARE_D(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_DISPLAY_RATE(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC37D_HEAD_SET_MIN_FRAME_IDLE(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_DESKTOP_COLOR_ALPHA_RED(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_DESKTOP_COLOR_GREEN_BLUE(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_CURSOR_COLOR_NORM_SCALE(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_XOR_BLEND_FACTOR(head), TRUE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_CLAMP_RANGE_GREEN(head), FALSE);
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                 NVC57D_HEAD_SET_CLAMP_RANGE_RED_BLUE(head), FALSE);
+
+        ocsc1Ctrl = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_OCSC1CONTROL(head));
+        if (ocsc1Ctrl != 0xFFFFFFFFU) {
+            nvDmaSetStartEvoMethod(pChannel, NVC57D_HEAD_SET_OCSC1CONTROL(head), 1);
+            nvDmaSetEvoMethodData(pChannel, ocsc1Ctrl);
+            if (FLD_TEST_DRF(C57D, _HEAD_SET_OCSC1CONTROL, _ENABLE, _ENABLE, ocsc1Ctrl)) {
+                for (NvU32 c = 0; c < 12; c++) {
+                    const NvU32 off = NVC57D_HEAD_SET_OCSC1COEFFICIENT_C00(head) + c * 4;
+                    nvDmaSetStartEvoMethod(pChannel, off, 1);
+                    nvDmaSetEvoMethodData(pChannel, nvDmaLoadPioMethod(pCoreDma, off));
+                }
+            }
+        }
+
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_TILE_POSITION(head), TRUE);
+
+        dscCtrl = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_DSC_CONTROL(head));
+        if (dscCtrl != 0xFFFFFFFFU) {
+            nvDmaSetStartEvoMethod(pChannel, NVC57D_HEAD_SET_DSC_CONTROL(head), 1);
+            nvDmaSetEvoMethodData(pChannel, dscCtrl);
+            if (FLD_TEST_DRF(C57D, _HEAD_SET_DSC_CONTROL, _ENABLE, _TRUE, dscCtrl)) {
+                SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                         NVC57D_HEAD_SET_DSC_PPS_CONTROL(head), FALSE);
+                SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                         NVC57D_HEAD_SET_DSC_PPS_HEAD(head), FALSE);
+                for (NvU32 i = 0; i < 32; i++) {
+                    const NvU32 off = NVC57D_HEAD_SET_DSC_PPS_DATA0(head) + i * 4;
+                    nvDmaSetStartEvoMethod(pChannel, off, 1);
+                    nvDmaSetEvoMethodData(pChannel, nvDmaLoadPioMethod(pCoreDma, off));
+                }
+            }
+        }
+
+        SyncCoreMethodFromArmed3(pCoreDma, pChannel, NVC57D_HEAD_SET_RG_MERGE(head), FALSE);
+
+        if (hasC6) {
+            SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                     NVC67D_HEAD_SET_RASTER_HBLANK_DELAY(head), TRUE);
+            SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                     NVC67D_HEAD_SET_HDMI_DSC_HCACTIVE(head), TRUE);
+            SyncCoreMethodFromArmed3(pCoreDma, pChannel,
+                                     NVC67D_HEAD_SET_HDMI_DSC_HCBLANK(head), TRUE);
+        }
+    }
+
+    return TRUE;
+}
+
+NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
+                                  NvU32 head,
+                                  NVHwModeTimingsEvo *pHwTimings,
+                                  struct NvKmsMode *pKmsMode,
+                                  enum nvKmsPixelDepth *pPixelDepth,
+                                  NvBool *pWindowsAligned)
+{
+    const void *pCoreDma;
+    NvU32 rasterSizeRaw, rasterSyncEndRaw, rasterBlankEndRaw, rasterBlankStartRaw;
+    NvU32 pclkRaw, ctrlOrRaw, ctrlRaw, vpInRaw, vpOutRaw;
+    NvU32 hTotal, vTotal, hSyncEndVal, vSyncEndVal;
+    NvU32 hBlankEndVal, vBlankEndVal, hBlankStartVal, vBlankStartVal;
+    NvU32 hVisible, vVisible, hSyncStart, vSyncStart, hSyncEnd, vSyncEnd;
+    NvU64 pclkHz;
+    NvBool hSyncNeg, vSyncNeg, interlaced;
+    NvBool windowsAligned = TRUE;
+    enum nvKmsTimingsProtocol sorProtocol = NVKMS_PROTOCOL_SOR_SINGLE_TMDS_A;
+    NvU32 win;
+
+    if (pHwTimings == NULL || pKmsMode == NULL ||
+        pDevEvo == NULL || head >= pDevEvo->numHeads ||
+        !WaitCoreIdleForArmedRead3(pDevEvo, head)) {
+        return FALSE;
+    }
+
+    pCoreDma = pDevEvo->pSubDevices[0]->pCoreDma;
+
+    rasterSizeRaw       = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SIZE(head));
+    rasterSyncEndRaw    = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_SYNC_END(head));
+    rasterBlankEndRaw   = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_END(head));
+    rasterBlankStartRaw = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_RASTER_BLANK_START(head));
+    pclkRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head));
+    ctrlOrRaw           = nvDmaLoadPioMethod(pCoreDma, NVC57D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head));
+    ctrlRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_CONTROL(head));
+    vpInRaw             = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_VIEWPORT_SIZE_IN(head));
+    vpOutRaw            = nvDmaLoadPioMethod(pCoreDma, NVC37D_HEAD_SET_VIEWPORT_SIZE_OUT(head));
+
+    if (rasterSizeRaw == 0xFFFFFFFFU || pclkRaw == 0xFFFFFFFFU) {
+        return FALSE;
+    }
+
+    pclkHz = DRF_VAL(C37D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _HERTZ, pclkRaw);
+    if (FLD_TEST_DRF(C37D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY,
+                     _ADJ1000DIV1001, _TRUE, pclkRaw)) {
+        pclkHz = (pclkHz * 1000ULL) / 1001ULL;
+    }
+
+    hTotal         = DRF_VAL(C37D, _HEAD_SET_RASTER_SIZE, _WIDTH, rasterSizeRaw);
+    vTotal         = DRF_VAL(C37D, _HEAD_SET_RASTER_SIZE, _HEIGHT, rasterSizeRaw);
+    hSyncEndVal    = DRF_VAL(C37D, _HEAD_SET_RASTER_SYNC_END, _X, rasterSyncEndRaw);
+    vSyncEndVal    = DRF_VAL(C37D, _HEAD_SET_RASTER_SYNC_END, _Y, rasterSyncEndRaw);
+    hBlankEndVal   = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_END, _X, rasterBlankEndRaw);
+    vBlankEndVal   = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_END, _Y, rasterBlankEndRaw);
+    hBlankStartVal = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_START, _X, rasterBlankStartRaw);
+    vBlankStartVal = DRF_VAL(C37D, _HEAD_SET_RASTER_BLANK_START, _Y, rasterBlankStartRaw);
+
+    if (pclkHz == 0 || hTotal == 0 || vTotal == 0 ||
+        hBlankStartVal <= hBlankEndVal || vBlankStartVal <= vBlankEndVal ||
+        (hBlankEndVal + 1U) >= hTotal || (vBlankEndVal + 1U) >= vTotal) {
+        return FALSE;
+    }
+
+    hVisible   = hBlankStartVal - hBlankEndVal;
+    vVisible   = vBlankStartVal - vBlankEndVal;
+    hSyncStart = hTotal - (hBlankEndVal + 1U);
+    vSyncStart = vTotal - (vBlankEndVal + 1U);
+    hSyncEnd   = hSyncStart + hSyncEndVal + 1U;
+    vSyncEnd   = vSyncStart + vSyncEndVal + 1U;
+
+    if (hVisible == 0 || vVisible == 0 ||
+        hSyncStart <= hVisible || hSyncEnd <= hSyncStart || hSyncEnd > hTotal ||
+        vSyncStart <= vVisible || vSyncEnd <= vSyncStart || vSyncEnd > vTotal) {
+        return FALSE;
+    }
+
+    hSyncNeg = FLD_TEST_DRF(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE,
+                            _HSYNC_POLARITY, _NEGATIVE_TRUE, ctrlOrRaw);
+    vSyncNeg = FLD_TEST_DRF(C57D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE,
+                            _VSYNC_POLARITY, _NEGATIVE_TRUE, ctrlOrRaw);
+    interlaced = !FLD_TEST_DRF(C37D, _HEAD_SET_CONTROL,
+                               _STRUCTURE, _PROGRESSIVE, ctrlRaw);
+
+    nvkms_memset(pHwTimings, 0, sizeof(*pHwTimings));
+    pHwTimings->pixelClockHz        = (NvU32)pclkHz;
+    pHwTimings->rasterSize.x        = (NvU16)hTotal;
+    pHwTimings->rasterSize.y        = (NvU16)vTotal;
+    pHwTimings->rasterSyncEnd.x     = (NvU16)hSyncEndVal;
+    pHwTimings->rasterSyncEnd.y     = (NvU16)vSyncEndVal;
+    pHwTimings->rasterBlankEnd.x    = (NvU16)hBlankEndVal;
+    pHwTimings->rasterBlankEnd.y    = (NvU16)vBlankEndVal;
+    pHwTimings->rasterBlankStart.x  = (NvU16)hBlankStartVal;
+    pHwTimings->rasterBlankStart.y  = (NvU16)vBlankStartVal;
+    pHwTimings->hSyncPol            = hSyncNeg;
+    pHwTimings->vSyncPol            = vSyncNeg;
+    if (nvEvoFindArmedSorForHead3(pDevEvo, head, NULL, &sorProtocol)) {
+        pHwTimings->protocol = sorProtocol;
+    }
+    pHwTimings->viewPort.in.width   = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_IN, _WIDTH, vpInRaw);
+    pHwTimings->viewPort.in.height  = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_IN, _HEIGHT, vpInRaw);
+    pHwTimings->viewPort.out.width  = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_OUT, _WIDTH, vpOutRaw);
+    pHwTimings->viewPort.out.height = DRF_VAL(C37D, _HEAD_SET_VIEWPORT_SIZE_OUT, _HEIGHT, vpOutRaw);
+
+    if (pHwTimings->viewPort.in.width == 0 || pHwTimings->viewPort.in.height == 0) {
+        pHwTimings->viewPort.in.width  = (NvU16)hVisible;
+        pHwTimings->viewPort.in.height = (NvU16)vVisible;
+    }
+    if (pHwTimings->viewPort.out.width == 0 || pHwTimings->viewPort.out.height == 0) {
+        pHwTimings->viewPort.out.width  = (NvU16)hVisible;
+        pHwTimings->viewPort.out.height = (NvU16)vVisible;
+    }
+
+    /* Usage bounds (formats + scaler taps/downscale factors) are assigned by
+     * nvAssignDefaultUsageBounds() in AdoptSeamlessInheritedHeads(). */
+
+    if (pPixelDepth != NULL) {
+        *pPixelDepth = DecodePixelDepth3(ctrlOrRaw);
+    }
+
+    nvkms_memset(pKmsMode, 0, sizeof(*pKmsMode));
+    pKmsMode->timings.pixelClockHz = pclkHz;
+    pKmsMode->timings.RRx1k = (NvU32)((pclkHz * 1000ULL) /
+                                      ((NvU64)hTotal * (NvU64)vTotal));
+    pKmsMode->timings.hVisible   = (NvU16)hVisible;
+    pKmsMode->timings.hSyncStart = (NvU16)hSyncStart;
+    pKmsMode->timings.hSyncEnd   = (NvU16)hSyncEnd;
+    pKmsMode->timings.hTotal     = (NvU16)hTotal;
+    pKmsMode->timings.vVisible   = (NvU16)vVisible;
+    pKmsMode->timings.vSyncStart = (NvU16)vSyncStart;
+    pKmsMode->timings.vSyncEnd   = (NvU16)vSyncEnd;
+    pKmsMode->timings.vTotal     = (NvU16)vTotal;
+    pKmsMode->timings.interlaced = interlaced;
+    pKmsMode->timings.hSyncPos   = !hSyncNeg;
+    pKmsMode->timings.hSyncNeg   = hSyncNeg;
+    pKmsMode->timings.vSyncPos   = !vSyncNeg;
+    pKmsMode->timings.vSyncNeg   = vSyncNeg;
+    nvkms_snprintf(pKmsMode->name, sizeof(pKmsMode->name),
+                   "%ux%u", hVisible, vVisible);
+
+    for (win = 0; win < pDevEvo->numWindows; win++) {
+        NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win));
+        if (DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data) !=
+            GetWindowOwnerHead(pDevEvo, win)) {
+            windowsAligned = FALSE;
+            break;
+        }
+    }
+
+    if (pWindowsAligned != NULL) {
+        *pWindowsAligned = windowsAligned;
+    }
+
+    return TRUE;
 }
 
 NvBool nvComputeMinFrameIdle(

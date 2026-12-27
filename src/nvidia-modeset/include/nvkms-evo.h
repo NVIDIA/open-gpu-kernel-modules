@@ -418,6 +418,19 @@ void nvEvoLockStateSetMergeMode(NVDispEvoPtr pDispEvo);
 void nvEvoEnableMergeModePreModeset(NVDispEvoRec *pDispEvo,
                                     const NvU32 headsMask,
                                     NVEvoUpdateState *pUpdateState);
+
+static inline void nvEvoLatchSeamlessKexecHandover(NVDevEvoPtr pDevEvo)
+{
+    if (!pDevEvo->seamlessKexecHandover) {
+        pDevEvo->preQuiesceSkipConsoleRestore = pDevEvo->skipConsoleRestore;
+        pDevEvo->preQuiesceHandleConsoleHotplugs =
+            pDevEvo->handleConsoleHotplugs;
+        pDevEvo->seamlessKexecPreQuiesceValid = TRUE;
+    }
+    pDevEvo->seamlessKexecHandover = TRUE;
+    pDevEvo->skipConsoleRestore = TRUE;
+}
+void nvEvoQuiesceVrrForSeamlessKexec(NVDevEvoPtr pDevEvo);
 void nvEvoEnableMergeModePostModeset(NVDispEvoRec *pDispEvo,
                                      const NvU32 headsMask,
                                      NVEvoUpdateState *pUpdateState);

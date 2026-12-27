@@ -36,6 +36,7 @@
 #include "nvkms-hdmi.h"
 #include "nvkms-modepool.h"
 #include "nvkms-evo.h"
+#include "nvkms-evo3.h"
 #include "nvkms-flip.h"
 #include "nvkms-hw-flip.h"
 #include "nvkms-dma.h"
@@ -4882,7 +4883,9 @@ static void ClearApiHeadState(NVDevEvoRec *pDevEvo)
 static NvBool InitApiHeadStateOneDisp(NVDispEvoRec *pDispEvo)
 {
     NvU32 usedApiHeadsMask = 0x0;
-    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NVEvoMergeMode hwMergeMode[NVKMS_MAX_HEADS_PER_DISP] = { };
+    NvBool headAssigned[NVKMS_MAX_HEADS_PER_DISP] = { };
 
     for (NvU32 apiHead = 0; apiHead < ARRAY_LEN(pDispEvo->apiHeadState); apiHead++) {
         NvU32 layer;
@@ -4909,10 +4912,32 @@ static NvBool InitApiHeadStateOneDisp(NVDispEvoRec *pDispEvo)
     }
 
     for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
-        if (pDispEvo->headState[head].pConnectorEvo != NULL) {
+        if (pDispEvo->headState[head].pConnectorEvo != NULL &&
+            pDevEvo->hal->caps.supportsMergeMode && !pDevEvo->displaylessHw) {
+            hwMergeMode[head] = nvEvoReadArmedHeadMergeMode3(pDevEvo, head);
+        } else {
+            hwMergeMode[head] = NV_EVO_MERGE_MODE_DISABLED;
+        }
+    }
+
+    /*
+     * Pass 1: assign an API head to every active primary or non-merged HW head.
+     * Secondary heads of a 2Heads1OR merge pair (NVC57D_HEAD_SET_RG_MERGE_MODE_SLAVE)
+     * are attached onto their primary head's API head in Pass 2 so NVKMS tracks
+     * hwHeadsMask, mergeMode, mergeHeadSection, and lock state accurately.
+     */
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        if (pDispEvo->headState[head].pConnectorEvo != NULL &&
+            hwMergeMode[head] != NV_EVO_MERGE_MODE_SECONDARY) {
             NvU32 apiHead;
             const NVConnectorEvoRec *pConnectorEvo =
                 pDispEvo->headState[head].pConnectorEvo;
+            NVDpyEvoRec *pDpyEvo = nvGetDpyEvoFromDispEvo(pDispEvo,
+                pConnectorEvo->displayId);
+
+            if (pDpyEvo == NULL || pDpyEvo->apiHead != NV_INVALID_HEAD) {
+                continue;
+            }
 
             /* Find unused api-head which support the equal number of layers */
             for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
@@ -4928,21 +4953,88 @@ static NvBool InitApiHeadStateOneDisp(NVDispEvoRec *pDispEvo)
             }
             nvAssert(apiHead < pDevEvo->numApiHeads);
 
-            /*
-             * Use the pDpyEvo for the connector, since we may not have one
-             * for display id if it's a dynamic one.
-             */
-            NVDpyEvoRec *pDpyEvo = nvGetDpyEvoFromDispEvo(pDispEvo,
-                pConnectorEvo->displayId);
-
-            nvAssert(pDpyEvo->apiHead == NV_INVALID_HEAD);
-
             pDpyEvo->apiHead = apiHead;
             nvAssignHwHeadsMaskApiHeadState(
                 &pDispEvo->apiHeadState[apiHead],
                 NVBIT(head));
             pDispEvo->apiHeadState[apiHead].activeDpys =
                 nvAddDpyIdToEmptyDpyIdList(pConnectorEvo->displayId);
+            pDispEvo->headState[head].mergeMode = hwMergeMode[head];
+            pDispEvo->headState[head].mergeHeadSection = 0;
+            headAssigned[head] = TRUE;
+        }
+    }
+
+    /*
+     * Pass 2: combine active 2Heads1OR secondary heads onto their primary
+     * head's API head, and populate headControl raster/flip lock state to match
+     * hardware so both seamless flips and subsequent modeset teardown disable
+     * merge mode cleanly.
+     */
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        if (pDispEvo->headState[head].pConnectorEvo == NULL || headAssigned[head]) {
+            continue;
+        }
+
+        const NVConnectorEvoRec *pConnectorEvo =
+            pDispEvo->headState[head].pConnectorEvo;
+        NVDpyEvoRec *pDpyEvo = nvGetDpyEvoFromDispEvo(pDispEvo,
+            pConnectorEvo->displayId);
+        NvU32 primaryApiHead = (pDpyEvo != NULL) ? pDpyEvo->apiHead : NV_INVALID_HEAD;
+
+        if (hwMergeMode[head] == NV_EVO_MERGE_MODE_SECONDARY &&
+            primaryApiHead < pDevEvo->numApiHeads) {
+            NVDispApiHeadStateEvoRec *pPrimaryApi =
+                &pDispEvo->apiHeadState[primaryApiHead];
+            NvU32 primaryHead = nvGetPrimaryHwHead(pDispEvo, primaryApiHead);
+
+            if (primaryHead < pDevEvo->numHeads &&
+                nvPopCount32(pPrimaryApi->hwHeadsMask) == 1 &&
+                pDispEvo->headState[primaryHead].mergeMode == NV_EVO_MERGE_MODE_PRIMARY &&
+                pDispEvo->headState[primaryHead].pConnectorEvo == pConnectorEvo &&
+                pDispEvo->headState[primaryHead].activeRmId ==
+                    pDispEvo->headState[head].activeRmId &&
+                pDevEvo->apiHead[primaryApiHead].numLayers ==
+                    pDevEvo->head[head].numLayers) {
+                nvAssignHwHeadsMaskApiHeadState(
+                    pPrimaryApi,
+                    pPrimaryApi->hwHeadsMask | NVBIT(head));
+                pDispEvo->headState[head].mergeMode = NV_EVO_MERGE_MODE_SECONDARY;
+                pDispEvo->headState[head].mergeHeadSection = 1;
+                nvEvoPopulateInheritedMergeHeadControl3(pDevEvo,
+                                                        pDispEvo->displayOwner,
+                                                        primaryHead,
+                                                        head);
+                headAssigned[head] = TRUE;
+                continue;
+            }
+        }
+
+        /* Fallback: keep unassigned active head tracked on its own API head. */
+        {
+            NvU32 apiHead;
+            for (apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+                if ((NVBIT(apiHead) & usedApiHeadsMask) != 0x0) {
+                    continue;
+                }
+                if (pDevEvo->apiHead[apiHead].numLayers ==
+                        pDevEvo->head[head].numLayers) {
+                    usedApiHeadsMask |= NVBIT(apiHead);
+                    break;
+                }
+            }
+            if (apiHead < pDevEvo->numApiHeads) {
+                if (pDpyEvo != NULL && pDpyEvo->apiHead == NV_INVALID_HEAD) {
+                    pDpyEvo->apiHead = apiHead;
+                }
+                nvAssignHwHeadsMaskApiHeadState(
+                    &pDispEvo->apiHeadState[apiHead],
+                    NVBIT(head));
+                pDispEvo->apiHeadState[apiHead].activeDpys =
+                    nvAddDpyIdToEmptyDpyIdList(pConnectorEvo->displayId);
+                pDispEvo->headState[head].mergeMode = hwMergeMode[head];
+                headAssigned[head] = TRUE;
+            }
         }
     }
 
@@ -5063,6 +5155,458 @@ void nvEvoPostModesetUnregisterFlipOccurredEvent(NVDispEvoRec *pDispEvo,
         pChannel->completionNotifierEventHandle = 0;
         pChannel->completionNotifierEventRefPtr = NULL;
     }
+}
+
+static NvBool Combine2Heads1OrTimings(
+    const NVHwModeTimingsEvo *pPrimary,
+    const NVHwModeTimingsEvo *pSecondary,
+    NVHwModeTimingsEvo *pCombinedHw,
+    struct NvKmsMode *pCombinedMode)
+{
+    NvU32 hTotal, hSyncEndVal, hBlankEndVal, hBlankStartVal;
+    NvU32 vTotal, vSyncEndVal, vBlankEndVal, vBlankStartVal;
+    NvU32 hVisible, vVisible, hSyncStart, vSyncStart, hSyncEnd, vSyncEnd;
+    NvU64 pclkHz;
+
+    if (pPrimary->rasterSize.x != pSecondary->rasterSize.x ||
+        pPrimary->rasterSize.y != pSecondary->rasterSize.y ||
+        pPrimary->rasterSyncEnd.x != pSecondary->rasterSyncEnd.x ||
+        pPrimary->rasterSyncEnd.y != pSecondary->rasterSyncEnd.y ||
+        pPrimary->rasterBlankEnd.x != pSecondary->rasterBlankEnd.x ||
+        pPrimary->rasterBlankEnd.y != pSecondary->rasterBlankEnd.y ||
+        pPrimary->rasterBlankStart.x != pSecondary->rasterBlankStart.x ||
+        pPrimary->rasterBlankStart.y != pSecondary->rasterBlankStart.y ||
+        pPrimary->pixelClockHz != pSecondary->pixelClockHz ||
+        pPrimary->hSyncPol != pSecondary->hSyncPol ||
+        pPrimary->vSyncPol != pSecondary->vSyncPol ||
+        pPrimary->viewPort.in.width != pSecondary->viewPort.in.width ||
+        pPrimary->viewPort.out.width != pSecondary->viewPort.out.width) {
+        return FALSE;
+    }
+
+    if (pPrimary->rasterSize.x > 0x7FFFU ||
+        pPrimary->rasterBlankStart.x >= 0x7FFFU ||
+        pPrimary->viewPort.in.width > 0x7FFFU ||
+        pPrimary->viewPort.out.width > 0x7FFFU ||
+        ((NvU64)pPrimary->pixelClockHz * 2ULL) > 0xFFFFFFFFULL) {
+        return FALSE;
+    }
+
+    hTotal         = (NvU32)pPrimary->rasterSize.x * 2U;
+    hSyncEndVal    = (((NvU32)pPrimary->rasterSyncEnd.x + 1U) * 2U) - 1U;
+    hBlankEndVal   = (((NvU32)pPrimary->rasterBlankEnd.x + 1U) * 2U) - 1U;
+    hBlankStartVal = (((NvU32)pPrimary->rasterBlankStart.x + 1U) * 2U) - 1U;
+    vTotal         = pPrimary->rasterSize.y;
+    vSyncEndVal    = pPrimary->rasterSyncEnd.y;
+    vBlankEndVal   = pPrimary->rasterBlankEnd.y;
+    vBlankStartVal = pPrimary->rasterBlankStart.y;
+    pclkHz         = (NvU64)pPrimary->pixelClockHz * 2ULL;
+
+    if (hBlankStartVal <= hBlankEndVal || (hBlankEndVal + 1U) >= hTotal ||
+        vBlankStartVal <= vBlankEndVal || (vBlankEndVal + 1U) >= vTotal) {
+        return FALSE;
+    }
+
+    hVisible   = hBlankStartVal - hBlankEndVal;
+    vVisible   = vBlankStartVal - vBlankEndVal;
+    hSyncStart = hTotal - (hBlankEndVal + 1U);
+    vSyncStart = vTotal - (vBlankEndVal + 1U);
+    hSyncEnd   = hSyncStart + hSyncEndVal + 1U;
+    vSyncEnd   = vSyncStart + vSyncEndVal + 1U;
+
+    if (hVisible == 0 || vVisible == 0 ||
+        hSyncStart <= hVisible || hSyncEnd <= hSyncStart || hSyncEnd > hTotal ||
+        vSyncStart <= vVisible || vSyncEnd <= vSyncStart || vSyncEnd > vTotal) {
+        return FALSE;
+    }
+
+    *pCombinedHw = *pPrimary;
+    pCombinedHw->pixelClockHz       = (NvU32)pclkHz;
+    pCombinedHw->rasterSize.x       = (NvU16)hTotal;
+    pCombinedHw->rasterSyncEnd.x    = (NvU16)hSyncEndVal;
+    pCombinedHw->rasterBlankEnd.x   = (NvU16)hBlankEndVal;
+    pCombinedHw->rasterBlankStart.x = (NvU16)hBlankStartVal;
+    pCombinedHw->viewPort.in.width  = (NvU16)(pPrimary->viewPort.in.width * 2U);
+    pCombinedHw->viewPort.out.width = (NvU16)(pPrimary->viewPort.out.width * 2U);
+
+    nvkms_memset(pCombinedMode, 0, sizeof(*pCombinedMode));
+    pCombinedMode->timings.pixelClockHz = pclkHz;
+    pCombinedMode->timings.RRx1k = (NvU32)((pclkHz * 1000ULL) /
+                                           ((NvU64)hTotal * (NvU64)vTotal));
+    pCombinedMode->timings.hVisible   = (NvU16)hVisible;
+    pCombinedMode->timings.hSyncStart = (NvU16)hSyncStart;
+    pCombinedMode->timings.hSyncEnd   = (NvU16)hSyncEnd;
+    pCombinedMode->timings.hTotal     = (NvU16)hTotal;
+    pCombinedMode->timings.vVisible   = (NvU16)vVisible;
+    pCombinedMode->timings.vSyncStart = (NvU16)vSyncStart;
+    pCombinedMode->timings.vSyncEnd   = (NvU16)vSyncEnd;
+    pCombinedMode->timings.vTotal     = (NvU16)vTotal;
+    pCombinedMode->timings.interlaced = FALSE;
+    pCombinedMode->timings.hSyncPos   = !pPrimary->hSyncPol;
+    pCombinedMode->timings.hSyncNeg   = pPrimary->hSyncPol;
+    pCombinedMode->timings.vSyncPos   = !pPrimary->vSyncPol;
+    pCombinedMode->timings.vSyncNeg   = pPrimary->vSyncPol;
+    nvkms_snprintf(pCombinedMode->name, sizeof(pCombinedMode->name),
+                   "%ux%u", hVisible, vVisible);
+
+    return TRUE;
+}
+
+static void AdoptSeamlessInheritedHeads(NVDevEvoPtr pDevEvo)
+{
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex;
+    NvU32 inheritedCount = 0;
+    NvBool allActiveHeadsAdopted = TRUE;
+    NvBool allWindowsAligned = TRUE;
+    NVEvoModesetUpdateState *pModesetUpdate;
+    static const struct NvKmsModeValidationParams defaultValidationParams = { };
+
+    /* Always reset prior inheritance state before attempting adoption. */
+    pDevEvo->seamlessKexecInherited = FALSE;
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            pDispEvo->apiHeadState[apiHead].inheritedMode.valid = FALSE;
+        }
+    }
+
+    if (!nvkms_seamless_kexec_display() || pDevEvo->displaylessHw) {
+        return;
+    }
+
+    pModesetUpdate = nvCalloc(1, sizeof(*pModesetUpdate));
+    if (pModesetUpdate == NULL) {
+        return;
+    }
+
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+            NVDispApiHeadStateEvoRec *pApiHeadState =
+                &pDispEvo->apiHeadState[apiHead];
+            NVHwModeTimingsEvo hwTimings;
+            struct NvKmsMode kmsMode;
+            enum nvKmsPixelDepth pixelDepth = NVKMS_PIXEL_DEPTH_24_444;
+            NvBool windowsAligned = FALSE;
+            NvU32 hwHeadsMask;
+            NvU32 numHwHeads;
+            NvU32 primaryHead;
+
+            if (!nvApiHeadIsActive(pDispEvo, apiHead)) {
+                continue;
+            }
+
+            hwHeadsMask = pApiHeadState->hwHeadsMask;
+            numHwHeads = nvPopCount32(hwHeadsMask);
+            primaryHead = nvGetPrimaryHwHead(pDispEvo, apiHead);
+
+            if (primaryHead >= pDevEvo->numHeads ||
+                pDispEvo->headState[primaryHead].pConnectorEvo == NULL ||
+                pDispEvo->headState[primaryHead].activeRmId == 0x0) {
+                allActiveHeadsAdopted = FALSE;
+                continue;
+            }
+
+            if (numHwHeads == 1) {
+                if (pDispEvo->headState[primaryHead].mergeMode !=
+                    NV_EVO_MERGE_MODE_DISABLED) {
+                    allActiveHeadsAdopted = FALSE;
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                                 "Seamless kexec takeover: head %u has unpaired mergeMode=%u; failing closed",
+                                 primaryHead,
+                                 pDispEvo->headState[primaryHead].mergeMode);
+                    continue;
+                }
+
+                if (!nvEvoReadArmedHeadTimings3(pDevEvo, primaryHead, &hwTimings,
+                                                &kmsMode, &pixelDepth,
+                                                &windowsAligned)) {
+                    allActiveHeadsAdopted = FALSE;
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                                 "Seamless kexec takeover: head %u active in RM but ARMED timings unreadable; failing closed",
+                                 primaryHead);
+                    continue;
+                }
+
+                nvAssignDefaultUsageBounds(pDispEvo, &hwTimings.viewPort,
+                                           &defaultValidationParams);
+                pDispEvo->headState[primaryHead].timings = hwTimings;
+                pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, primaryHead,
+                                           &pDispEvo->headState[primaryHead]);
+                pApiHeadState->timings = hwTimings;
+                pApiHeadState->inheritedMode.valid = TRUE;
+                pApiHeadState->inheritedMode.dpyId =
+                    pDispEvo->headState[primaryHead].pConnectorEvo->displayId;
+                pApiHeadState->inheritedMode.mode = kmsMode;
+            } else if (numHwHeads == 2) {
+                NvU32 secondaryMask = hwHeadsMask & ~NVBIT(primaryHead);
+                NvU32 secondaryHead = BIT_IDX_32(secondaryMask);
+                NVHwModeTimingsEvo secTimings;
+                struct NvKmsMode secMode;
+                enum nvKmsPixelDepth secDepth = NVKMS_PIXEL_DEPTH_24_444;
+                NvBool secWindowsAligned = FALSE;
+                NVHwModeTimingsEvo combinedHw;
+                struct NvKmsMode combinedMode;
+
+                if (secondaryHead >= pDevEvo->numHeads ||
+                    pDispEvo->headState[primaryHead].mergeMode != NV_EVO_MERGE_MODE_PRIMARY ||
+                    pDispEvo->headState[secondaryHead].mergeMode != NV_EVO_MERGE_MODE_SECONDARY ||
+                    !nvEvoReadArmedHeadTimings3(pDevEvo, primaryHead, &hwTimings,
+                                                &kmsMode, &pixelDepth,
+                                                &windowsAligned) ||
+                    !nvEvoReadArmedHeadTimings3(pDevEvo, secondaryHead, &secTimings,
+                                                &secMode, &secDepth,
+                                                &secWindowsAligned) ||
+                    kmsMode.timings.interlaced || secMode.timings.interlaced ||
+                    !Combine2Heads1OrTimings(&hwTimings, &secTimings,
+                                             &combinedHw, &combinedMode)) {
+                    allActiveHeadsAdopted = FALSE;
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                                 "Seamless kexec takeover: 2Heads1OR pair (hwHeads=0x%x) unreadable or mismatched; failing closed",
+                                 hwHeadsMask);
+                    continue;
+                }
+
+                windowsAligned = windowsAligned && secWindowsAligned;
+                nvAssignDefaultUsageBounds(pDispEvo, &hwTimings.viewPort,
+                                           &defaultValidationParams);
+                nvAssignDefaultUsageBounds(pDispEvo, &secTimings.viewPort,
+                                           &defaultValidationParams);
+                nvAssignDefaultUsageBounds(pDispEvo, &combinedHw.viewPort,
+                                           &defaultValidationParams);
+                pDispEvo->headState[primaryHead].timings = hwTimings;
+                pDispEvo->headState[primaryHead].pixelDepth = pixelDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, primaryHead,
+                                           &pDispEvo->headState[primaryHead]);
+                pDispEvo->headState[secondaryHead].timings = secTimings;
+                pDispEvo->headState[secondaryHead].pixelDepth = secDepth;
+                nvEvoReadArmedHeadProcAmp3(pDevEvo, secondaryHead,
+                                           &pDispEvo->headState[secondaryHead]);
+                pApiHeadState->timings = combinedHw;
+                pApiHeadState->inheritedMode.valid = TRUE;
+                pApiHeadState->inheritedMode.dpyId =
+                    pDispEvo->headState[primaryHead].pConnectorEvo->displayId;
+                pApiHeadState->inheritedMode.mode = combinedMode;
+                kmsMode = combinedMode;
+            } else {
+                allActiveHeadsAdopted = FALSE;
+                continue;
+            }
+
+            /* Populate software color attributes to match adopted ARMED state. */
+            pApiHeadState->attributes.dvc = 0;
+            pApiHeadState->attributes.color.range =
+                (pDispEvo->headState[primaryHead].procAmp.colorRange == NVT_COLOR_RANGE_LIMITED) ?
+                    NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED :
+                    NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
+            switch (pDispEvo->headState[primaryHead].procAmp.colorFormat) {
+            case NVT_COLOR_FORMAT_YCbCr444:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr444;
+                break;
+            case NVT_COLOR_FORMAT_YCbCr422:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr422;
+                break;
+            case NVT_COLOR_FORMAT_YCbCr420:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_YCbCr420;
+                break;
+            case NVT_COLOR_FORMAT_RGB:
+            default:
+                pApiHeadState->attributes.color.format =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+                break;
+            }
+            switch (pDispEvo->headState[primaryHead].pixelDepth) {
+            case NVKMS_PIXEL_DEPTH_18_444:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_6;
+                break;
+            case NVKMS_PIXEL_DEPTH_30_444:
+            case NVKMS_PIXEL_DEPTH_20_422:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+                break;
+            case NVKMS_PIXEL_DEPTH_36_444:
+            case NVKMS_PIXEL_DEPTH_24_422:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_12;
+                break;
+            default:
+                pApiHeadState->attributes.color.bpc =
+                    NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+                break;
+            }
+            switch (pDispEvo->headState[primaryHead].procAmp.colorimetry) {
+            case NVT_COLORIMETRY_YUV_601:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT601;
+                break;
+            case NVT_COLORIMETRY_YUV_709:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT709;
+                break;
+            case NVT_COLORIMETRY_BT2020RGB:
+            case NVT_COLORIMETRY_BT2020YCC:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
+                break;
+            default:
+                pApiHeadState->attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+                break;
+            }
+
+            if (!windowsAligned) {
+                allWindowsAligned = FALSE;
+            }
+
+            NvU32 priSorRaw = NV_INVALID_OR, secSorRaw = NV_INVALID_OR;
+            NvS32 priSor = -1, secSor = -1;
+            NvU32 priStall = 0, priRate = 0, priDsc = 0;
+            NvU32 secStall = 0, secRate = 0, secDsc = 0;
+
+            if (nvEvoFindArmedSorForHead3(pDevEvo, primaryHead, &priSorRaw, NULL)) {
+                priSor = (NvS32)priSorRaw;
+            }
+            nvEvoReadArmedHeadDiag3(pDevEvo, primaryHead,
+                                    &priStall, &priRate, &priDsc,
+                                    NULL, NULL, NULL);
+            nvEvoLogArmedColorDiag3(pDispEvo, primaryHead, "adopted");
+            if (numHwHeads == 2) {
+                NvU32 secHead = BIT_IDX_32(hwHeadsMask & ~NVBIT(primaryHead));
+                if (secHead < pDevEvo->numHeads) {
+                    if (nvEvoFindArmedSorForHead3(pDevEvo, secHead, &secSorRaw, NULL)) {
+                        secSor = (NvS32)secSorRaw;
+                    }
+                    nvEvoReadArmedHeadDiag3(pDevEvo, secHead,
+                                            &secStall, &secRate, &secDsc,
+                                            NULL, NULL, NULL);
+                    nvEvoLogArmedColorDiag3(pDispEvo, secHead, "adopted");
+                }
+            }
+
+            inheritedCount++;
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "Seamless kexec takeover: inherited active apiHead %u (hwHeads=0x%x, %ux%u@%u.%03uHz, pclk=%lluHz, dpy=0x%x, windowsAligned=%u, sor=%d/%d, stall=0x%x/0x%x, rate=0x%x/0x%x, dsc=0x%x/0x%x)",
+                         apiHead,
+                         hwHeadsMask,
+                         kmsMode.timings.hVisible,
+                         kmsMode.timings.vVisible,
+                         kmsMode.timings.RRx1k / 1000U,
+                         kmsMode.timings.RRx1k % 1000U,
+                         (unsigned long long)kmsMode.timings.pixelClockHz,
+                         nvDpyIdToNvU32(pApiHeadState->inheritedMode.dpyId),
+                         windowsAligned ? 1U : 0U,
+                         priSor, secSor,
+                         priStall, secStall,
+                         priRate, secRate,
+                         priDsc, secDsc);
+        }
+    }
+
+    if (inheritedCount > 0 && allActiveHeadsAdopted && allWindowsAligned) {
+        /*
+         * Avoid colliding with pre-kexec ARMED display CTXDMA handles pinned
+         * in NVDisplay's instance-memory hash table until the incoming
+         * compositor flips every head. Bits [14:13] of clientData are unused
+         * by NVKMS_RM_HANDLE_SPACE_DEVICE() (bits [10:0]) and
+         * nvFreeUnixRmHandle() masks only the low 16 bits, so rotating the
+         * bank here keeps all post-adoption LUT/notifier/semaphore/FB handles
+         * strictly disjoint from inherited scanout handles across kexec hops.
+         */
+        const NvU32 curBank = pDevEvo->handleAllocator.clientData;
+        const NvU32 rmClientBank = (nvEvoGlobal.clientHandle >> 16) & 0xFFFFU;
+        NvU32 usedBanks[NVKMS_MAX_HEADS_PER_DISP * 2];
+        NvU32 numUsedBanks = 0;
+
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+            for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+                NvU32 olutDma = 0, cursorDma = 0;
+
+                if (!nvHeadIsActive(pDispEvo, head)) {
+                    continue;
+                }
+
+                nvEvoReadArmedHeadCtxDmas3(pDevEvo, head, &olutDma, &cursorDma);
+                if (olutDma != 0 && numUsedBanks < ARRAY_LEN(usedBanks)) {
+                    usedBanks[numUsedBanks++] = (olutDma >> 16) & 0xFFFFU;
+                }
+                if (cursorDma != 0 && numUsedBanks < ARRAY_LEN(usedBanks)) {
+                    usedBanks[numUsedBanks++] = (cursorDma >> 16) & 0xFFFFU;
+                }
+            }
+        }
+
+        if (numUsedBanks > 0) {
+            static const NvU32 kBankXor[] = { 0x0000U, 0x4000U, 0x2000U, 0x6000U };
+            NvU32 chosenBank = curBank;
+
+            for (NvU32 bi = 0; bi < ARRAY_LEN(kBankXor); bi++) {
+                const NvU32 cand = curBank ^ kBankXor[bi];
+                NvBool conflict = (cand == 0U || cand == rmClientBank);
+
+                for (NvU32 ui = 0; !conflict && ui < numUsedBanks; ui++) {
+                    if (usedBanks[ui] == cand) {
+                        conflict = TRUE;
+                    }
+                }
+                if (!conflict) {
+                    chosenBank = cand;
+                    break;
+                }
+            }
+
+            if (chosenBank != curBank) {
+                pDevEvo->handleAllocator.clientData = chosenBank;
+                nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                            "Seamless kexec takeover: rotated RM handle bank 0x%04x -> 0x%04x (avoiding %u inherited ARMED CTXDMA bank refs)",
+                            curBank, chosenBank, numUsedBanks);
+            }
+        }
+
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+            for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+                NVDispApiHeadStateEvoRec *pApiHeadState =
+                    &pDispEvo->apiHeadState[apiHead];
+                NvU32 primaryHead;
+
+                if (!pApiHeadState->inheritedMode.valid) {
+                    continue;
+                }
+
+                primaryHead = nvGetPrimaryHwHead(pDispEvo, apiHead);
+                if (primaryHead >= pDevEvo->numHeads) {
+                    continue;
+                }
+
+                nvkms_memset(pModesetUpdate, 0, sizeof(*pModesetUpdate));
+                for (NvU32 layer = 0; layer < pDevEvo->apiHead[apiHead].numLayers;
+                     layer++) {
+                    nvEvoSetFlipOccurredEvent(
+                        pDispEvo, primaryHead, layer,
+                        pApiHeadState->flipOccurredEvent[layer].ref_ptr,
+                        pModesetUpdate);
+                }
+                nvEvoPreModesetRegisterFlipOccurredEvent(pDispEvo, primaryHead,
+                                                         pModesetUpdate);
+            }
+        }
+        pDevEvo->seamlessKexecInherited = TRUE;
+        pDevEvo->skipConsoleRestore = TRUE;
+    } else if (inheritedCount > 0) {
+        /*
+         * Fail closed: if any active head failed timing readout or window
+         * ownership does not match hardware, a full modeset is required before
+         * flips can execute; do not advertise inherited active modes to DRM.
+         */
+        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+            for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+                pDispEvo->apiHeadState[apiHead].inheritedMode.valid = FALSE;
+            }
+        }
+        nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                    "Seamless kexec takeover: incomplete head/window adoption; failing closed to normal modeset");
+    }
+
+    nvFree(pModesetUpdate);
 }
 
 static NvBool InitApiHeadState(NVDevEvoRec *pDevEvo)
@@ -5282,6 +5826,8 @@ NvBool nvAllocCoreChannelEvo(NVDevEvoPtr pDevEvo)
                     "Failed to initialize the api heads.");
         goto failed;
     }
+
+    AdoptSeamlessInheritedHeads(pDevEvo);
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
         nvRmRegisterBacklight(pDispEvo);
@@ -5567,19 +6113,25 @@ NvBool nvResumeDevEvo(NVDevEvoRec *pDevEvo)
     if (NV0073_CTRL_SYSTEM_GET_CAP(pDevEvo->commonCapsBits,
                 NV0073_CTRL_SYSTEM_CAPS_CROSS_BAR_SUPPORTED)) {
 
-        /*
-         * Shutdown all heads before restoring the SOR assignments because in
-         * case of hibernate-resume the SOR, for which NVKMS is trying to
-         * restore the assignment, might be in use by the boot display setup
-         * by vbios/gop driver.
-         */
-        nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
-                           NULL /* pTestFunc, shut down all heads */,
-                           NULL /* pData */,
-                           TRUE /* doRasterLock */);
+        if ((nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) &&
+            !nvAllHeadsInactive(pDevEvo)) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec resume: preserving active display heads and SOR assignments");
+        } else {
+            /*
+             * Shutdown all heads before restoring the SOR assignments because in
+             * case of hibernate-resume the SOR, for which NVKMS is trying to
+             * restore the assignment, might be in use by the boot display setup
+             * by vbios/gop driver.
+             */
+            nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
+                               NULL /* pTestFunc, shut down all heads */,
+                               NULL /* pData */,
+                               TRUE /* doRasterLock */);
 
-        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
-            RestoreSorAssignList(pDispEvo, disp[dispIndex].sorAssignList);
+            FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+                RestoreSorAssignList(pDispEvo, disp[dispIndex].sorAssignList);
+            }
         }
     }
 
@@ -5604,6 +6156,8 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
     NVDispEvoPtr pDispEvo;
     NvU32 dispIndex;
     NvU32 head;
+
+    pDevEvo->seamlessKexecInherited = FALSE;
 
     ClearApiHeadState(pDevEvo);
 
@@ -5641,6 +6195,34 @@ void nvFreeCoreChannelEvo(NVDevEvoPtr pDevEvo)
 
     // Unmap and free the cursor controls for all heads
     nvFreeCursorEvo(pDevEvo);
+
+    /*
+     * Under seamless kexec handover, surface unregister skipped flipping
+     * active scanout layers to NULL so live display stays lit. Release the
+     * software-tracked flip surface refcounts here before clearing head layer
+     * counts and freeing pDevEvo->gpus so zero NVSurfaceEvoRec structs leak.
+     */
+    if (pDevEvo->seamlessKexecHandover && pDevEvo->gpus != NULL) {
+        NVFlipEvoHwState *pFlipState = nvCalloc(1, sizeof(*pFlipState));
+        if (pFlipState != NULL) {
+            for (NvU32 sd = 0; sd < pDevEvo->numSubDevices; sd++) {
+                for (head = 0; head < pDevEvo->numHeads; head++) {
+                    NVEvoSubDevHeadStateRec *pSdHeadState =
+                        &pDevEvo->gpus[sd].headState[head];
+                    nvInitFlipEvoHwState(pDevEvo, sd, head, pFlipState);
+                    nvkms_memset(&pSdHeadState->cursor, 0,
+                                 sizeof(pSdHeadState->cursor));
+                    nvkms_memset(&pSdHeadState->outputLut, 0,
+                                 sizeof(pSdHeadState->outputLut));
+                    nvkms_memset(pSdHeadState->layer, 0,
+                                 sizeof(pSdHeadState->layer));
+                    nvUpdateSurfacesFlipRefCount(pDevEvo, head, pFlipState,
+                                                 FALSE /* increase */);
+                }
+            }
+            nvFree(pFlipState);
+        }
+    }
 
     // TODO: Unregister all surfaces registered with this device.
 
@@ -8774,6 +9356,33 @@ void nvSetSwapBarrierNotifyEvo(NVDispEvoPtr pDispEvo,
  *
  * \return TRUE if the device was freed, FALSE otherwise.
  */
+void nvEvoQuiesceVrrForSeamlessKexec(NVDevEvoPtr pDevEvo)
+{
+    NVDispEvoPtr pDispEvo;
+    NvU32 dispIndex;
+
+    if (pDevEvo == NULL || pDevEvo->displaylessHw ||
+        pDevEvo->core == NULL || pDevEvo->coreInitMethodsPending ||
+        !pDevEvo->vrr.enabled) {
+        return;
+    }
+
+    nvCancelVrrFrameReleaseTimers(pDevEvo, ~0u);
+
+    FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+        NVEvoUpdateState updateState = { };
+
+        nvDisableVrr(pDispEvo, &updateState);
+        if (!nvIsUpdateStateEmpty(pDevEvo, &updateState)) {
+            nvEvoUpdateAndKickOff(pDispEvo, TRUE /* sync */,
+                                  &updateState, TRUE /* releaseElv */);
+        }
+    }
+
+    nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                "Seamless kexec display quiesce: disabled active VRR (ONE_SHOT -> CONTINUOUS) before handover");
+}
+
 NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
 {
     if (pDevEvo == NULL) {
@@ -8789,12 +9398,19 @@ NvBool nvFreeDevEvo(NVDevEvoPtr pDevEvo)
     FreeDIFRState(pDevEvo);
 
     if (pDevEvo->pNvKmsOpenDev != NULL) {
-        /*
-         * DP-MST allows to attach more than one heads/stream to single DP
-         * connector, and there is no way to convey that DP-MST configuration to
-         * next driver load; therefore disallow DP-MST.
-         */
-        nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        if (nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) {
+            nvEvoQuiesceVrrForSeamlessKexec(pDevEvo);
+            nvEvoLatchSeamlessKexecHandover(pDevEvo);
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec handover armed: skipping console restore/head shutdown on device free");
+        } else {
+            /*
+             * DP-MST allows to attach more than one heads/stream to single DP
+             * connector, and there is no way to convey that DP-MST configuration to
+             * next driver load; therefore disallow DP-MST.
+             */
+            nvEvoRestoreConsole(pDevEvo, FALSE /* allowMST */);
+        }
 
         nvEvoUnregisterSurface(pDevEvo, pDevEvo->pNvKmsOpenDev,
                                pDevEvo->fbConsoleSurfaceHandle,

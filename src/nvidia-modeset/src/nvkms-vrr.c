@@ -22,7 +22,9 @@
  */
 
 #include "nvkms-dma.h"
+#include "nvkms-utils.h"
 #include "nvkms-evo.h"
+#include "nvkms-evo3.h"
 #include "nvkms-hdmi.h"
 #include "nvkms-rm.h"
 #include "nvkms-rmapi.h"
@@ -84,6 +86,7 @@ static void ConfigVrrPstateSwitch(NVDispEvoPtr pDispEvo,
                                   NvBool vrrState,
                                   NvBool vrrDirty,
                                   NvU32 head);
+static void ClearElvBlock(NVDispEvoPtr pDispEvo, NvU32 head);
 
 
 /*!
@@ -421,6 +424,92 @@ void nvDisableVrr(NVDispEvoRec *pDispEvo, NVEvoUpdateState *updateState)
 
     pDevEvo->vrr.enabled = FALSE;
     nvAssert(!nvAnyActiveVrrHeads(pDevEvo));
+}
+
+void nvClearInheritedVrrStallLock(NVDispEvoRec *pDispEvo)
+{
+    NVDevEvoPtr pDevEvo;
+    NVEvoUpdateState updateState = { };
+    NvU32 vrrHeadsMask = 0;
+    NvU32 armLwSvMask = 0;
+    NvBool crashLockHead[NVKMS_MAX_HEADS_PER_DISP] = { };
+    NvU32 head;
+
+    if (pDispEvo == NULL || pDispEvo->pDevEvo == NULL) {
+        return;
+    }
+
+    pDevEvo = pDispEvo->pDevEvo;
+    if (pDevEvo->displaylessHw || pDevEvo->core == NULL ||
+        pDevEvo->coreInitMethodsPending ||
+        pDevEvo->hal->SetStallLock == NULL ||
+        pDevEvo->hal->SetDisplayRate == NULL) {
+        return;
+    }
+
+    for (head = 0; head < pDevEvo->numHeads; head++) {
+        NvU32 stallRaw = 0, rateRaw = 0;
+        NvBool vrrStallActive = FALSE, crashLock = FALSE;
+
+        if (!nvHeadIsActive(pDispEvo, head)) {
+            continue;
+        }
+
+        if (!nvEvoReadArmedHeadDiag3(pDevEvo, head,
+                                     &stallRaw, &rateRaw, NULL, NULL,
+                                     &vrrStallActive, &crashLock)) {
+            continue;
+        }
+
+        if (vrrStallActive) {
+            vrrHeadsMask |= NVBIT(head);
+            crashLockHead[head] = crashLock;
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "Seamless kexec takeover: clearing leftover hardware VRR/stall-lock on head %u (stall=0x%x, rate=0x%x)",
+                         head, stallRaw, rateRaw);
+        }
+    }
+
+    if (vrrHeadsMask == 0) {
+        return;
+    }
+
+    nvRMSyncEvoChannel(pDevEvo, pDevEvo->core, __LINE__);
+
+    FOR_EACH_EVO_HW_HEAD_IN_MASK(vrrHeadsMask, head) {
+        const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+        const NVHwModeTimingsEvo *pTimings = &pHeadState->timings;
+        NVEvoHeadControlPtr pHC =
+            &pDevEvo->gpus[pDispEvo->displayOwner].headControl[head];
+
+        if (pHeadState->activeRmId != 0 &&
+            !pTimings->doubleScan &&
+            pTimings->rasterSize.y > pTimings->rasterBlankStart.y &&
+            pTimings->rasterBlankStart.y > pTimings->rasterBlankEnd.y) {
+            nvEvoArmLightweightSupervisor(pDispEvo, head, FALSE, TRUE);
+            armLwSvMask |= NVBIT(head);
+        }
+
+        if (pHeadState->activeRmId != 0) {
+            ClearElvBlock(pDispEvo, head);
+        }
+
+        pHC->crashLockUnstallMode = crashLockHead[head];
+        pDevEvo->hal->SetStallLock(pDispEvo, head, FALSE, &updateState);
+        pDevEvo->hal->SetDisplayRate(pDispEvo, head, FALSE, &updateState, 0);
+    }
+
+    nvEvoUpdateAndKickOff(pDispEvo, TRUE, &updateState, TRUE /* releaseElv */);
+
+    FOR_EACH_EVO_HW_HEAD_IN_MASK(vrrHeadsMask, head) {
+        NVEvoHeadControlPtr pHC =
+            &pDevEvo->gpus[pDispEvo->displayOwner].headControl[head];
+
+        if ((armLwSvMask & NVBIT(head)) != 0) {
+            nvEvoArmLightweightSupervisor(pDispEvo, head, FALSE, FALSE);
+        }
+        pHC->crashLockUnstallMode = FALSE;
+    }
 }
 
 static void RmEnableVrr(NVDispEvoRec *pDispEvo)

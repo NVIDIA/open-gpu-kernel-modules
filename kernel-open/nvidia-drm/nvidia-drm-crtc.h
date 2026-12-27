@@ -74,9 +74,21 @@ struct nv_drm_crtc {
     /**
      * @flip_list_lock:
      *
-     * Spinlock to protect @flip_list.
+     * Spinlock to protect @flip_list and @inherited_unflipped.
      */
     spinlock_t flip_list_lock;
+
+    /*
+     * Bounded grace budget after seamless kexec CRTC adoption to absorb
+     * spurious empty-queue flip events from pre-kexec / coreInitMethodsPending
+     * releaseElv awaken flushes and the initial old_fb==NULL transition across
+     * all layers without tripping WARN_ON(nv_flip == NULL).
+     *
+     * inherited_spurious_until stays 0 until the first DRM flip is enqueued
+     * (so waiting at SDDM cannot expire the budget), then arms a 5s deadline.
+     */
+    u8 inherited_spurious_flips;
+    unsigned long inherited_spurious_until;
 
     /**
      * @modeset_permission_filep:
@@ -340,6 +352,10 @@ static inline void nv_drm_crtc_enqueue_flip(struct nv_drm_crtc *nv_crtc,
                                             struct nv_drm_flip *nv_flip)
 {
     spin_lock(&nv_crtc->flip_list_lock);
+    if (nv_crtc->inherited_spurious_flips > 0 &&
+        nv_crtc->inherited_spurious_until == 0) {
+        nv_crtc->inherited_spurious_until = jiffies + 5 * HZ;
+    }
     list_add(&nv_flip->list_entry, &nv_crtc->flip_list);
     spin_unlock(&nv_crtc->flip_list_lock);
 }
@@ -378,6 +394,11 @@ struct nv_drm_flip *nv_drm_crtc_dequeue_flip(struct nv_drm_crtc *nv_crtc)
 void nv_drm_enumerate_crtcs_and_planes(
     struct nv_drm_device *nv_dev,
     const struct NvKmsKapiDeviceResourcesInfo *pResInfo);
+
+void nv_drm_adopt_inherited_modes(struct nv_drm_device *nv_dev);
+void nv_drm_crtc_disable_vblanks_for_unload(struct nv_drm_device *nv_dev);
+void nv_drm_crtc_unregister_vblanks_sync(struct nv_drm_device *nv_dev);
+void nv_drm_detach_states_for_seamless_unload(struct nv_drm_device *nv_dev);
 
 int nv_drm_get_crtc_crc32_ioctl(struct drm_device *dev,
                                 void *data, struct drm_file *filep);

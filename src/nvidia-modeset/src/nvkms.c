@@ -949,6 +949,11 @@ static void RevokePermissionsInternal(
 
 static void RestoreConsole(NVDevEvoPtr pDevEvo)
 {
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
+        nvEvoLatchSeamlessKexecHandover(pDevEvo);
+        return;
+    }
+
     // Try to issue a modeset and flip to the framebuffer console surface.
     const NvBool bFail = nvkms_test_fail_alloc_core_channel(
                      NVKMS_FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE);
@@ -993,9 +998,15 @@ static NvBool ReleaseModesetOwnership(struct NvKmsPerOpenDev *pOpenDev)
 
     pDevEvo->modesetOwner = NULL;
     pDevEvo->modesetOwnerOrSubOwnerChanged = TRUE;
-    pDevEvo->handleConsoleHotplugs = TRUE;
-
-    RestoreConsole(pDevEvo);
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
+        nvEvoLatchSeamlessKexecHandover(pDevEvo);
+        /* Record post-ownership-release intent so disarm restores it cleanly. */
+        pDevEvo->preQuiesceHandleConsoleHotplugs = TRUE;
+        pDevEvo->handleConsoleHotplugs = FALSE;
+    } else {
+        pDevEvo->handleConsoleHotplugs = TRUE;
+        RestoreConsole(pDevEvo);
+    }
     RevokePermissionsInternal(NVBIT(NV_KMS_PERMISSIONS_TYPE_FLIPPING) |
                               NVBIT(NV_KMS_PERMISSIONS_TYPE_MODESET) |
                               NVBIT(NV_KMS_PERMISSIONS_TYPE_SUB_OWNER),
@@ -4867,6 +4878,49 @@ static NvBool UnregisterVblankIntrCallback(struct NvKmsPerOpen *pOpen,
     return TRUE;
 }
 
+static NvBool GetInheritedHeadMode(struct NvKmsPerOpen *pOpen,
+                                   void *pParamsVoid)
+{
+    struct NvKmsGetInheritedHeadModeParams *pParams = pParamsVoid;
+    struct NvKmsPerOpenDev *pOpenDev =
+        GetPerOpenDev(pOpen, pParams->request.deviceHandle);
+    NVDevEvoPtr pDevEvo;
+    NVDispEvoPtr pDispEvo;
+    const NVDispApiHeadStateEvoRec *pApiHeadState;
+    const NvU32 apiHead = pParams->request.head;
+
+    nvkms_memset(&pParams->reply, 0, sizeof(pParams->reply));
+
+    if (pOpenDev == NULL || pOpen->clientType != NVKMS_CLIENT_KERNEL_SPACE) {
+        return FALSE;
+    }
+
+    pDevEvo = pOpenDev->pDevEvo;
+    if (pDevEvo == NULL || pDevEvo->nDispEvo == 0 ||
+        apiHead >= pDevEvo->numApiHeads) {
+        return FALSE;
+    }
+
+    pDispEvo = pDevEvo->pDispEvo[0];
+    if (pDispEvo == NULL) {
+        return FALSE;
+    }
+
+    if (!nvkms_seamless_kexec_display()) {
+        return TRUE;
+    }
+
+    pApiHeadState = &pDispEvo->apiHeadState[apiHead];
+    if (!pApiHeadState->inheritedMode.valid) {
+        return TRUE;
+    }
+
+    pParams->reply.active = TRUE;
+    pParams->reply.dpyId  = pApiHeadState->inheritedMode.dpyId;
+    pParams->reply.mode   = pApiHeadState->inheritedMode.mode;
+    return TRUE;
+}
+
 /*!
  * Perform the ioctl operation requested by the client.
  *
@@ -4994,6 +5048,7 @@ NvBool nvKmsIoctl(
         ENTRY(NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED, FramebufferConsoleDisabled),
         ENTRY(NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK, RegisterVblankIntrCallback),
         ENTRY(NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK, UnregisterVblankIntrCallback),
+        ENTRY(NVKMS_IOCTL_GET_INHERITED_HEAD_MODE, GetInheritedHeadMode),
     };
 
     struct NvKmsPerOpen *pOpen = pOpenVoid;
@@ -6816,6 +6871,33 @@ static int suspendCounter = 0;
  * of suspend calls so that it can deallocate the core channels on the first
  * call to suspend(), and reallocate them on the last call to resume().
  */
+void nvKmsSeamlessKexecQuiesce(NvBool enable)
+{
+    NVDevEvoPtr pDevEvo;
+
+    FOR_ALL_EVO_DEVS(pDevEvo) {
+        if (enable) {
+            nvEvoQuiesceVrrForSeamlessKexec(pDevEvo);
+            nvEvoLatchSeamlessKexecHandover(pDevEvo);
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec display quiesce armed (PRESERVE_HW active)");
+        } else {
+            pDevEvo->seamlessKexecHandover = FALSE;
+            if (pDevEvo->seamlessKexecPreQuiesceValid) {
+                if (!pDevEvo->seamlessKexecInherited) {
+                    pDevEvo->skipConsoleRestore =
+                        pDevEvo->preQuiesceSkipConsoleRestore;
+                }
+                pDevEvo->handleConsoleHotplugs =
+                    pDevEvo->preQuiesceHandleConsoleHotplugs;
+                pDevEvo->seamlessKexecPreQuiesceValid = FALSE;
+            }
+            nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                        "Seamless kexec display quiesce disarmed");
+        }
+    }
+}
+
 void nvKmsSuspend(NvU32 gpuId)
 {
     if (suspendCounter == 0) {
@@ -6824,23 +6906,29 @@ void nvKmsSuspend(NvU32 gpuId)
         FOR_ALL_EVO_DEVS(pDevEvo) {
             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Suspending");
 
-            /*
-             * Shut down all heads and skip console restore.
-             *
-             * This works around an RM bug where it fails to train DisplayPort
-             * links during resume if the system was suspended while heads were
-             * active.
-             *
-             * XXX TODO bug 1850734: In addition to fixing the above
-             * RM bug, NVKMS should clear pDispEvo head and connector state
-             * that becomes stale after suspend. Shutting the heads down here
-             * clears the relevant state explicitly.
-             */
-            nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
-                               NULL /* pTestFunc, shut down all heads */,
-                               NULL /* pData */,
-                               TRUE /* doRasterLock */);
-            pDevEvo->skipConsoleRestore = TRUE;
+            if (nvkms_seamless_kexec_quiesce_armed() || pDevEvo->seamlessKexecHandover) {
+                nvEvoLatchSeamlessKexecHandover(pDevEvo);
+                nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+                            "Seamless kexec handover armed: skipping nvShutDownApiHeads on suspend");
+            } else {
+                /*
+                 * Shut down all heads and skip console restore.
+                 *
+                 * This works around an RM bug where it fails to train DisplayPort
+                 * links during resume if the system was suspended while heads were
+                 * active.
+                 *
+                 * XXX TODO bug 1850734: In addition to fixing the above
+                 * RM bug, NVKMS should clear pDispEvo head and connector state
+                 * that becomes stale after suspend. Shutting the heads down here
+                 * clears the relevant state explicitly.
+                 */
+                nvShutDownApiHeads(pDevEvo, pDevEvo->pNvKmsOpenDev,
+                                   NULL /* pTestFunc, shut down all heads */,
+                                   NULL /* pData */,
+                                   TRUE /* doRasterLock */);
+                pDevEvo->skipConsoleRestore = TRUE;
+            }
 
             DisableAndCleanVblankSyncObjectForAllOpens(pDevEvo);
 

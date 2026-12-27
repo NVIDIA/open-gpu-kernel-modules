@@ -36,8 +36,8 @@
 
 #if defined(NV_DRM_HAS_COLOROP)
 #include "nvidia-drm-color-pipeline.h"
-#include <drm/drm_atomic_uapi.h>
 #endif
+#include <drm/drm_atomic_uapi.h>
 
 #include "nvmisc.h"
 #include "nv_common_utils.h"
@@ -2491,12 +2491,160 @@ static inline struct nv_drm_crtc_state *nv_drm_crtc_state_alloc(void)
     return nv_state;
 }
 
+static bool nv_drm_modes_match_timings(
+    const struct NvKmsKapiDisplayMode *a,
+    const struct NvKmsKapiDisplayMode *b)
+{
+    NvS64 pclk_diff = (NvS64)a->timings.pixelClockHz -
+                      (NvS64)b->timings.pixelClockHz;
+
+    if (pclk_diff < 0) {
+        pclk_diff = -pclk_diff;
+    }
+
+    return (a->timings.hVisible   == b->timings.hVisible) &&
+           (a->timings.hSyncStart == b->timings.hSyncStart) &&
+           (a->timings.hSyncEnd   == b->timings.hSyncEnd) &&
+           (a->timings.hTotal     == b->timings.hTotal) &&
+           (a->timings.vVisible   == b->timings.vVisible) &&
+           (a->timings.vSyncStart == b->timings.vSyncStart) &&
+           (a->timings.vSyncEnd   == b->timings.vSyncEnd) &&
+           (a->timings.vTotal     == b->timings.vTotal) &&
+           (a->timings.flags.interlaced == b->timings.flags.interlaced) &&
+           (a->timings.flags.hSyncPos   == b->timings.flags.hSyncPos) &&
+           (a->timings.flags.hSyncNeg   == b->timings.flags.hSyncNeg) &&
+           (a->timings.flags.vSyncPos   == b->timings.flags.vSyncPos) &&
+           (a->timings.flags.vSyncNeg   == b->timings.flags.vSyncNeg) &&
+           (pclk_diff <= 2000);
+}
+
+static bool nv_drm_crtc_populate_inherited_state(
+    struct drm_crtc *crtc,
+    struct nv_drm_crtc_state *nv_state,
+    struct NvKmsKapiInheritedHeadMode *out_inherited,
+    bool *out_head_active)
+{
+    struct nv_drm_device *nv_dev;
+    struct nv_drm_crtc *nv_crtc;
+    struct NvKmsKapiInheritedHeadMode inherited;
+    struct NvKmsKapiDisplayMode matched_kapi_mode;
+    struct drm_display_mode mode;
+    NvBool preferred_mode = NV_FALSE;
+    bool found_validated_mode = false;
+    NvU32 mode_idx = 0;
+
+    if (out_head_active != NULL) {
+        *out_head_active = false;
+    }
+
+    if (crtc == NULL || crtc->dev == NULL || nv_state == NULL) {
+        return false;
+    }
+
+    nv_dev = to_nv_device(crtc->dev);
+    if (!nv_drm_seamless_kexec_display_module_param ||
+        nv_dev == NULL || nv_dev->inSuspend ||
+        nv_dev->pDevice == NULL ||
+        nvKmsSeamless == NULL ||
+        nvKmsSeamless->getInheritedHeadMode == NULL) {
+        return false;
+    }
+
+    nv_crtc = to_nv_crtc(crtc);
+    memset(&inherited, 0, sizeof(inherited));
+
+    if (!nvKmsSeamless->getInheritedHeadMode(nv_dev->pDevice, nv_crtc->head,
+                                             &inherited) ||
+        !inherited.active || inherited.display == 0) {
+        return false;
+    }
+
+    if (out_head_active != NULL) {
+        *out_head_active = true;
+    }
+
+    memset(&matched_kapi_mode, 0, sizeof(matched_kapi_mode));
+
+    /*
+     * Require an exact match from the display's validated mode list (including
+     * sync polarity, preferredMode -> DRM_MODE_TYPE_PREFERRED, and mode name)
+     * so userspace compositors such as aquamarine (761f054) match MODE_ID via
+     * memcmp(&drmMode, currentModeInfo, sizeof(drmModeModeInfo)) == 0.
+     * Fail closed if no validated connector mode matches hardware timings.
+     */
+    while (mode_idx < 512U) {
+        struct NvKmsKapiDisplayMode cand;
+        NvBool valid = NV_FALSE;
+        NvBool cand_preferred = NV_FALSE;
+        int ret = nvKms->getDisplayMode(nv_dev->pDevice, inherited.display,
+                                        mode_idx++, &cand, &valid,
+                                        &cand_preferred);
+        if (ret <= 0) {
+            break;
+        }
+        if (!valid) {
+            continue;
+        }
+        if (nv_drm_modes_match_timings(&inherited.mode, &cand)) {
+            matched_kapi_mode = cand;
+            preferred_mode = cand_preferred;
+            found_validated_mode = true;
+            break;
+        }
+    }
+
+    if (!found_validated_mode) {
+        NV_DRM_DEV_LOG_INFO(
+            nv_dev,
+            "Seamless kexec takeover: head %u hardware timings (%ux%u, pclk=%uHz, dpy=0x%x) did not match any validated connector mode; failing closed",
+            nv_crtc->head,
+            inherited.mode.timings.hVisible,
+            inherited.mode.timings.vVisible,
+            inherited.mode.timings.pixelClockHz,
+            inherited.display);
+        return false;
+    }
+
+    memset(&mode, 0, sizeof(mode));
+    nvkms_display_mode_to_drm_mode(&matched_kapi_mode, &mode);
+    mode.type |= DRM_MODE_TYPE_DRIVER;
+    if (preferred_mode) {
+        mode.type |= DRM_MODE_TYPE_PREFERRED;
+    }
+
+    if (drm_atomic_set_mode_for_crtc(&nv_state->base, &mode) < 0) {
+        return false;
+    }
+
+    nv_state->base.enable = true;
+    nv_state->base.active = true;
+#if defined(NV_DRM_CRTC_STATE_HAS_NO_VBLANK)
+    nv_state->base.no_vblank = false;
+#endif
+
+    memset(&nv_state->req_config.flags, 0, sizeof(nv_state->req_config.flags));
+    nv_state->req_config.modeSetConfig.bActive = NV_TRUE;
+    nv_state->req_config.modeSetConfig.numDisplays = 1;
+    memset(nv_state->req_config.modeSetConfig.displays, 0,
+           sizeof(nv_state->req_config.modeSetConfig.displays));
+    nv_state->req_config.modeSetConfig.displays[0] = inherited.display;
+    nv_state->req_config.modeSetConfig.mode = matched_kapi_mode;
+
+    if (out_inherited != NULL) {
+        *out_inherited = inherited;
+        out_inherited->mode = matched_kapi_mode;
+    }
+
+    return true;
+}
+
 #if defined(NV_DRM_CRTC_FUNCS_HAS_ATOMIC_CREATE_STATE)
 /**
  * nv_drm_atomic_crtc_atomic_create_state - crtc state creation hook
  * @crtc: DRM crtc
  *
- * Allocate an empty DRM crtc state.
+ * Allocate an empty DRM crtc state (or inherit active pre-kexec hardware mode
+ * when seamless_kexec_display=1).
  */
 static struct drm_crtc_state *nv_drm_atomic_crtc_atomic_create_state(struct drm_crtc *crtc)
 {
@@ -2512,6 +2660,8 @@ static struct drm_crtc_state *nv_drm_atomic_crtc_atomic_create_state(struct drm_
     __drm_atomic_helper_crtc_state_reset(&nv_state->base, crtc);
 #endif
 
+    nv_drm_crtc_populate_inherited_state(crtc, nv_state, NULL, NULL);
+
     return &nv_state->base;
 }
 #else
@@ -2519,7 +2669,8 @@ static struct drm_crtc_state *nv_drm_atomic_crtc_atomic_create_state(struct drm_
  * nv_drm_atomic_crtc_reset - crtc state reset hook
  * @crtc: DRM crtc
  *
- * Allocate an empty DRM crtc state.
+ * Allocate an empty DRM crtc state (or inherit active pre-kexec hardware mode
+ * when seamless_kexec_display=1).
  */
 static void nv_drm_atomic_crtc_reset(struct drm_crtc *crtc)
 {
@@ -2545,6 +2696,7 @@ static void nv_drm_atomic_crtc_reset(struct drm_crtc *crtc)
         nv_state->base = *crtc->state;
         kfree(crtc->state);
         crtc->state = &nv_state->base;
+        nv_drm_crtc_populate_inherited_state(crtc, nv_state, NULL, NULL);
     } else {
         kfree(nv_state);
     }
@@ -3520,6 +3672,299 @@ void nv_drm_enumerate_crtcs_and_planes(
         }
 
     }
+}
+
+void nv_drm_adopt_inherited_modes(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev;
+    struct drm_crtc *crtc;
+
+    if (!nv_drm_seamless_kexec_display_module_param ||
+        nv_dev == NULL || nv_dev->dev == NULL || nv_dev->pDevice == NULL ||
+        nvKmsSeamless == NULL || nvKmsSeamless->getInheritedHeadMode == NULL) {
+        return;
+    }
+
+    dev = nv_dev->dev;
+    drm_modeset_lock_all(dev);
+
+    /*
+     * Ensure every connector (including non-HPD polled connectors skipped by
+     * drm_helper_hpd_irq_event()) has run detection and populated its EDID /
+     * NVKMS modepool before matching hardware timings against validated modes.
+     */
+    {
+        struct drm_connector *det_conn = NULL;
+        struct drm_connector_list_iter det_iter;
+
+        drm_connector_list_iter_begin(dev, &det_iter);
+        drm_for_each_connector_iter(det_conn, &det_iter) {
+            struct nv_drm_connector *nv_conn = to_nv_connector(det_conn);
+            if ((det_conn->status == connector_status_unknown ||
+                 nv_conn->nv_detected_encoder == NULL) &&
+                det_conn->funcs != NULL && det_conn->funcs->detect != NULL) {
+                det_conn->status = det_conn->funcs->detect(det_conn, false);
+            }
+        }
+        drm_connector_list_iter_end(&det_iter);
+    }
+
+    {
+        bool any_failed = false;
+
+        nv_drm_for_each_crtc(crtc, dev) {
+            struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+            struct nv_drm_crtc_state *nv_state;
+            struct NvKmsKapiInheritedHeadMode inherited;
+            struct drm_encoder *encoder = NULL;
+            struct nv_drm_encoder *matched_encoder = NULL;
+            struct drm_connector *connector = NULL;
+            bool head_active = false;
+
+            if (crtc->state == NULL) {
+                continue;
+            }
+
+            nv_state = to_nv_crtc_state(crtc->state);
+            if (!nv_drm_crtc_populate_inherited_state(crtc, nv_state,
+                                                      &inherited, &head_active)) {
+                if (head_active) {
+                    any_failed = true;
+                }
+                if (crtc->state->active || crtc->state->enable ||
+                    crtc->state->mode_blob != NULL) {
+                    WARN_ON(drm_atomic_set_mode_for_crtc(crtc->state, NULL) != 0);
+                    crtc->state->enable = false;
+                    crtc->state->active = false;
+                    memset(&nv_state->req_config.modeSetConfig, 0,
+                           sizeof(nv_state->req_config.modeSetConfig));
+                    nv_state->req_config.modeSetConfig.olutFpNormScale =
+                        NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+                }
+                continue;
+            }
+
+            nv_drm_for_each_encoder(encoder, dev) {
+                struct nv_drm_encoder *nv_enc = to_nv_encoder(encoder);
+                if (nv_enc->hDisplay == inherited.display &&
+                    nv_enc->nv_connector != NULL) {
+                    matched_encoder = nv_enc;
+                    break;
+                }
+            }
+
+            if (matched_encoder == NULL ||
+                matched_encoder->nv_connector->base.state == NULL ||
+                (matched_encoder->nv_connector->base.state->crtc != NULL &&
+                 matched_encoder->nv_connector->base.state->crtc != crtc)) {
+                /* Fail closed: never leave an active CRTC without an exclusive connector. */
+                any_failed = true;
+                WARN_ON(drm_atomic_set_mode_for_crtc(crtc->state, NULL) != 0);
+                crtc->state->enable = false;
+                crtc->state->active = false;
+                memset(&nv_state->req_config.modeSetConfig, 0,
+                       sizeof(nv_state->req_config.modeSetConfig));
+                nv_state->req_config.modeSetConfig.olutFpNormScale =
+                    NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+                continue;
+            }
+
+            connector = &matched_encoder->nv_connector->base;
+            if (connector->state->crtc == NULL) {
+                /*
+                 * __drm_atomic_helper_connector_destroy_state() drops one
+                 * connector reference whenever state->crtc != NULL.
+                 */
+                drm_connector_get(connector);
+            }
+            connector->state->crtc = crtc;
+            connector->state->best_encoder = &matched_encoder->base;
+            connector->status = connector_status_connected;
+            matched_encoder->nv_connector->nv_detected_encoder = matched_encoder;
+            matched_encoder->base.crtc = crtc;
+
+            crtc->state->connector_mask |= drm_connector_mask(connector);
+            crtc->state->encoder_mask |= drm_encoder_mask(&matched_encoder->base);
+            crtc->enabled = true;
+            drm_mode_copy(&crtc->mode, &crtc->state->mode);
+
+            spin_lock(&nv_crtc->flip_list_lock);
+            nv_crtc->inherited_spurious_flips = 4;
+            nv_crtc->inherited_spurious_until = 0;
+            spin_unlock(&nv_crtc->flip_list_lock);
+
+            nv_dev->hasInheritedActiveHeads = NV_TRUE;
+            NV_DRM_DEV_LOG_INFO(
+                nv_dev,
+                "Seamless kexec takeover: adopted CRTC head %u (%s, mode_id=%u, dpy=0x%x)",
+                nv_crtc->head,
+                crtc->state->mode.name,
+                crtc->state->mode_blob ? crtc->state->mode_blob->base.id : 0U,
+                inherited.display);
+        }
+
+        if (any_failed) {
+            struct drm_connector *rb_conn = NULL;
+            struct drm_connector_list_iter rb_iter;
+            struct drm_encoder *rb_enc = NULL;
+
+            NV_DRM_DEV_LOG_INFO(
+                nv_dev,
+                "Seamless kexec takeover: one or more active heads failed CRTC adoption; rolling back all CRTCs to fail-closed");
+
+            drm_connector_list_iter_begin(dev, &rb_iter);
+            drm_for_each_connector_iter(rb_conn, &rb_iter) {
+                if (rb_conn->state != NULL && rb_conn->state->crtc != NULL) {
+                    rb_conn->state->crtc = NULL;
+                    rb_conn->state->best_encoder = NULL;
+                    drm_connector_put(rb_conn);
+                }
+            }
+            drm_connector_list_iter_end(&rb_iter);
+
+            nv_drm_for_each_encoder(rb_enc, dev) {
+                rb_enc->crtc = NULL;
+            }
+
+            nv_drm_for_each_crtc(crtc, dev) {
+                struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+                struct nv_drm_crtc_state *nv_state;
+
+                if (crtc->state != NULL) {
+                    nv_state = to_nv_crtc_state(crtc->state);
+                    WARN_ON(drm_atomic_set_mode_for_crtc(crtc->state, NULL) != 0);
+                    crtc->state->enable = false;
+                    crtc->state->active = false;
+                    crtc->state->connector_mask = 0;
+                    crtc->state->encoder_mask = 0;
+                    memset(&nv_state->req_config.modeSetConfig, 0,
+                           sizeof(nv_state->req_config.modeSetConfig));
+                    nv_state->req_config.modeSetConfig.olutFpNormScale =
+                        NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
+                }
+                crtc->enabled = false;
+                memset(&crtc->mode, 0, sizeof(crtc->mode));
+                spin_lock(&nv_crtc->flip_list_lock);
+                nv_crtc->inherited_spurious_flips = 0;
+                nv_crtc->inherited_spurious_until = 0;
+                spin_unlock(&nv_crtc->flip_list_lock);
+            }
+
+            nv_dev->hasInheritedActiveHeads = NV_FALSE;
+        }
+    }
+
+    drm_modeset_unlock_all(dev);
+}
+
+void nv_drm_crtc_disable_vblanks_for_unload(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev;
+    struct drm_crtc *crtc;
+
+    if (nv_dev == NULL || nv_dev->dev == NULL) {
+        return;
+    }
+
+    dev = nv_dev->dev;
+    if (!drm_dev_has_vblank(dev)) {
+        return;
+    }
+
+    nv_drm_for_each_crtc(crtc, dev) {
+        drm_crtc_vblank_off(crtc);
+    }
+}
+
+void nv_drm_crtc_unregister_vblanks_sync(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev;
+    struct drm_crtc *crtc;
+
+    if (nv_dev == NULL || nv_dev->dev == NULL || nv_dev->pDevice == NULL) {
+        return;
+    }
+
+    dev = nv_dev->dev;
+    nv_drm_for_each_crtc(crtc, dev) {
+        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+        unsigned long irqflags;
+
+        mutex_lock(&nv_crtc->vblank_q_lock);
+        if (nv_crtc->vblankIntrCallback != NULL) {
+            nvKms->unregisterVblankIntrCallback(nv_dev->pDevice, nv_crtc->head,
+                                                nv_crtc->vblankIntrCallback);
+            nv_crtc->vblankIntrCallback = NULL;
+        }
+
+        spin_lock_irqsave(&dev->vblank_time_lock, irqflags);
+#if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+        nv_crtc->last_vblank_time = 0;
+#endif
+        nv_crtc->vblank_intr_fired = false;
+        spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
+        mutex_unlock(&nv_crtc->vblank_q_lock);
+    }
+}
+
+void nv_drm_detach_states_for_seamless_unload(struct nv_drm_device *nv_dev)
+{
+    struct drm_device *dev;
+    struct drm_connector *connector = NULL;
+    struct drm_connector_list_iter conn_iter;
+    struct drm_encoder *encoder = NULL;
+    struct drm_plane *plane = NULL;
+    struct drm_crtc *crtc = NULL;
+
+    if (nv_dev == NULL || nv_dev->dev == NULL) {
+        return;
+    }
+
+    dev = nv_dev->dev;
+    drm_modeset_lock_all(dev);
+
+    /*
+     * Pure software teardown without touching display hardware: break the
+     * connector->state->crtc self-reference cycle before drm_mode_config_cleanup()
+     * so connectors and mode blobs release cleanly without WARN_ON leaks.
+     */
+    drm_connector_list_iter_begin(dev, &conn_iter);
+    drm_for_each_connector_iter(connector, &conn_iter) {
+        if (connector->state != NULL && connector->state->crtc != NULL) {
+            connector->state->crtc = NULL;
+            connector->state->best_encoder = NULL;
+            drm_connector_put(connector);
+        }
+    }
+    drm_connector_list_iter_end(&conn_iter);
+
+    nv_drm_for_each_encoder(encoder, dev) {
+        encoder->crtc = NULL;
+    }
+
+    nv_drm_for_each_plane(plane, dev) {
+        if (plane->state != NULL) {
+            plane->state->crtc = NULL;
+            if (plane->state->fb != NULL) {
+                drm_framebuffer_put(plane->state->fb);
+                plane->state->fb = NULL;
+            }
+        }
+    }
+
+    nv_drm_for_each_crtc(crtc, dev) {
+        if (crtc->state != NULL) {
+            WARN_ON(drm_atomic_set_mode_for_crtc(crtc->state, NULL) != 0);
+            crtc->state->enable = false;
+            crtc->state->active = false;
+            crtc->state->connector_mask = 0;
+            crtc->state->encoder_mask = 0;
+            crtc->state->plane_mask = 0;
+        }
+        crtc->enabled = false;
+    }
+
+    drm_modeset_unlock_all(dev);
 }
 /*
  * Helper function to convert NvKmsKapiCrcs to drm_nvidia_crtc_crc32_out.

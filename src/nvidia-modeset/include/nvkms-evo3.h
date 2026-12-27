@@ -92,6 +92,52 @@ static inline NvU32 nvCscCoefConvertS514(float32_t x)
     return (NvU32)(0x001ffffc & clamp_S32(y, -0x100000, 0xfffff));
 }
 
+NvBool nvEvoFindArmedSorForHead3(NVDevEvoPtr pDevEvo,
+                                 NvU32 head,
+                                 NvU32 *pSorIndex,
+                                 enum nvKmsTimingsProtocol *pProtocol);
+
+NVEvoMergeMode nvEvoReadArmedHeadMergeMode3(NVDevEvoPtr pDevEvo,
+                                            NvU32 head);
+
+void nvEvoPopulateInheritedMergeHeadControl3(NVDevEvoPtr pDevEvo,
+                                             NvU32 sd,
+                                             NvU32 primaryHead,
+                                             NvU32 secondaryHead);
+
+NvBool nvEvoReadArmedHeadTimings3(NVDevEvoPtr pDevEvo,
+                                  NvU32 head,
+                                  NVHwModeTimingsEvo *pHwTimings,
+                                  struct NvKmsMode *pKmsMode,
+                                  enum nvKmsPixelDepth *pPixelDepth,
+                                  NvBool *pWindowsAligned);
+
+NvBool nvEvoReadArmedHeadDiag3(NVDevEvoPtr pDevEvo,
+                               NvU32 head,
+                               NvU32 *pStallLockRaw,
+                               NvU32 *pDispRateRaw,
+                               NvU32 *pDscCtrlRaw,
+                               NvU32 *pHeadCtrlRaw,
+                               NvBool *pVrrStallActive,
+                               NvBool *pCrashLockUnstall);
+
+void nvEvoReadArmedHeadProcAmp3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NVDispHeadStateEvoRec *pHeadState);
+
+void nvEvoReadArmedHeadCtxDmas3(NVDevEvoPtr pDevEvo,
+                                NvU32 head,
+                                NvU32 *pOlutCtxDma,
+                                NvU32 *pCursorCtxDma);
+
+void nvEvoLogArmedColorDiag3(NVDispEvoPtr pDispEvo,
+                             NvU32 head,
+                             const char *tag);
+
+NvBool nvEvoSyncCoreAssyFromArmed3(NVDevEvoPtr pDevEvo,
+                                   NVDispEvoPtr pDispEvo,
+                                   NVEvoUpdateState *updateState);
+
 NvBool nvComputeMinFrameIdle(
     const NVHwModeTimingsEvo *pTimings,
     NvU16 *pLeadingRasterLines,

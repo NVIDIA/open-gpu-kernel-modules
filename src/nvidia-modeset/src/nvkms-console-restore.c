@@ -23,6 +23,7 @@
 
 #include "nvkms-console-restore.h"
 #include "nvkms-dpy.h"
+#include "nvkms-evo.h"
 #include "nvkms-flip.h"
 #include "nvkms-modepool.h"
 #include "nvkms-modeset.h"
@@ -779,6 +780,12 @@ NvBool nvEvoRestoreConsole(NVDevEvoPtr pDevEvo, const NvBool allowMST)
      * early.
      */
     if (pDevEvo->displayHandle == 0x0) {
+        goto done;
+    }
+
+    if (pDevEvo->seamlessKexecHandover || nvkms_seamless_kexec_quiesce_armed()) {
+        nvEvoLatchSeamlessKexecHandover(pDevEvo);
+        ret = TRUE;
         goto done;
     }
 

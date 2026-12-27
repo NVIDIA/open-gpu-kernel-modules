@@ -405,5 +405,14 @@ nvkms_register_backlight(NvU32 gpu_id, NvU32 display_id, void *drv_priv,
 
 void nvkms_unregister_backlight(struct nvkms_backlight_device *nvkms_bd);
 
+/*
+ * Seamless LUO kexec display handover flag & hooks (default OFF).
+ */
+#define NVKMS_SEAMLESS_HANDOVER (1U << 0)
+
+NvBool nvkms_seamless_kexec_display(void);
+NvBool nvkms_seamless_kexec_quiesce_armed(void);
+void nvkms_seamless_kexec_quiesce(void);
+
 #endif /* _NVIDIA_MODESET_OS_INTERFACE_H_ */
 

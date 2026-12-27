@@ -270,6 +270,7 @@ enum NvKmsIoctlCommand {
     NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED,
     NVKMS_IOCTL_REGISTER_VBLANK_INTR_CALLBACK,
     NVKMS_IOCTL_UNREGISTER_VBLANK_INTR_CALLBACK,
+    NVKMS_IOCTL_GET_INHERITED_HEAD_MODE,
 };
 
 
@@ -4523,6 +4524,29 @@ struct NvKmsUnregisterVblankIntrCallbackReply {
 struct NvKmsUnregisterVblankIntrCallbackParams {
     struct NvKmsUnregisterVblankIntrCallbackRequest request; /*! in */
     struct NvKmsUnregisterVblankIntrCallbackReply reply;     /*! out */
+};
+
+/*!
+ * NVKMS_IOCTL_GET_INHERITED_HEAD_MODE:
+ *
+ * Query hardware-inherited active mode on an API head when
+ * seamless_kexec_display=1 is enabled. Kernel-mode clients only.
+ */
+struct NvKmsGetInheritedHeadModeRequest {
+    NvKmsDeviceHandle deviceHandle;
+    NvKmsDispHandle dispHandle;
+    NvU32 head;
+};
+
+struct NvKmsGetInheritedHeadModeReply {
+    NvBool active;
+    NVDpyId dpyId;
+    struct NvKmsMode mode;
+};
+
+struct NvKmsGetInheritedHeadModeParams {
+    struct NvKmsGetInheritedHeadModeRequest request; /*! in */
+    struct NvKmsGetInheritedHeadModeReply reply;     /*! out */
 };
 
 

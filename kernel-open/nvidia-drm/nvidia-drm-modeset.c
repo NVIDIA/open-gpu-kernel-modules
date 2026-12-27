@@ -48,6 +48,8 @@
 #endif
 
 #include <linux/dma-fence.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 
 struct nv_drm_atomic_state {
     struct NvKmsKapiRequestedModeSetConfig config;
@@ -63,12 +65,16 @@ static inline struct nv_drm_atomic_state *to_nv_atomic_state(
 nv_drm_atomic_state_base_t *
 nv_drm_atomic_state_alloc(struct drm_device *dev)
 {
+    /*
+     * sizeof(*nv_state) exceeds order-3 slab (>16 KiB) on Linux 7.4; use
+     * kvzalloc/kvfree to avoid contiguous page allocation failures.
+     */
     struct nv_drm_atomic_state *nv_state =
-            nv_drm_calloc(1, sizeof(*nv_state));
+            kvzalloc(sizeof(*nv_state), GFP_KERNEL);
 
     if (nv_state == NULL ||
         nv_drm_atomic_state_base_init(dev, &nv_state->base) < 0) {
-        nv_drm_free(nv_state);
+        kvfree(nv_state);
         return NULL;
     }
 
@@ -85,7 +91,7 @@ void nv_drm_atomic_state_free(nv_drm_atomic_state_base_t *state)
     struct nv_drm_atomic_state *nv_state =
                     to_nv_atomic_state(state);
     nv_drm_atomic_state_base_default_release(state);
-    nv_drm_free(nv_state);
+    kvfree(nv_state);
 }
 
 /**
@@ -421,6 +427,28 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
         return -EINVAL;
     }
 
+    /*
+     * During seamless kexec quiesce/unload, compositor shutdown (~CDRMBackend),
+     * drm_atomic_remove_fb(), and internal DRM client teardown must not push
+     * hardware plane/CRTC blanking to NVKMS. Update DRM software state and
+     * complete any events while preserving live hardware scanout.
+     */
+    if (nv_dev->seamlessKexecUnloading || nv_drm_seamless_kexec_quiesce_armed()) {
+        if (commit) {
+            for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
+                                          new_crtc_state, i) {
+                struct nv_drm_crtc_state *nv_new_crtc_state =
+                    to_nv_crtc_state(new_crtc_state);
+                if (nv_new_crtc_state->nv_flip != NULL) {
+                    nv_new_crtc_state->nv_flip->event = new_crtc_state->event;
+                    nv_new_crtc_state->nv_flip->pending_events = 0;
+                    new_crtc_state->event = NULL;
+                }
+            }
+        }
+        return 0;
+    }
+
     if (commit) {
         /*
          * This function does what is necessary to prepare the framebuffers
@@ -510,6 +538,22 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
         return -EINVAL;
     }
 
+    if (commit && nv_dev->hasInheritedActiveHeads) {
+        for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+            const struct NvKmsKapiHeadRequestedConfig *req =
+                &to_nv_crtc_state(new_crtc_state)->req_config;
+            if (drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+                req->flags.modeChanged ||
+                req->flags.activeChanged ||
+                req->flags.displaysChanged ||
+                req->flags.colorFormatChanged ||
+                req->flags.colorBpcChanged) {
+                nv_dev->hasInheritedActiveHeads = NV_FALSE;
+                break;
+            }
+        }
+    }
+
 #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
     if (commit) {
         struct drm_connector *connector;
@@ -562,7 +606,77 @@ int nv_drm_atomic_check(struct drm_device *dev,
     bool cursor_surface_changed;
     bool cursor_only_commit;
 
+    struct nv_drm_device *nv_dev = to_nv_device(dev);
     bool infoframe_changed;
+
+    /*
+     * On the first modeset after seamless kexec takeover, NVKMS has
+     * modesetOwnerOrSubOwnerChanged=TRUE and shuts down any head omitted
+     * from requestedHeadsBitMask. Include all other active inherited CRTCs
+     * so NVKMS keeps them lit in sync with DRM's adopted CRTC state.
+     *
+     * Note: drm_atomic_helper_check() has not run yet, so mode_changed /
+     * active_changed / connectors_changed are still false; compare against
+     * crtc->state and old connector state directly.
+     */
+    if (nv_dev->hasInheritedActiveHeads && state->allow_modeset) {
+        bool any_modeset = false;
+        struct drm_connector *connector;
+        struct drm_connector_state *connector_state;
+        int k;
+
+        for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+            if (crtc_state->mode_changed ||
+                crtc_state->active_changed ||
+                crtc_state->connectors_changed ||
+                (crtc->state != NULL &&
+                 (crtc_state->active != crtc->state->active ||
+                  crtc_state->enable != crtc->state->enable ||
+                  crtc_state->connector_mask != crtc->state->connector_mask ||
+                  !drm_mode_equal(&crtc->state->mode, &crtc_state->mode)))) {
+                any_modeset = true;
+                break;
+            }
+        }
+
+        if (!any_modeset) {
+            for_each_new_connector_in_state(state, connector, connector_state, k) {
+                struct drm_connector_state *old_connector_state =
+                    drm_atomic_get_old_connector_state(state, connector);
+                if (old_connector_state == NULL) {
+                    continue;
+                }
+                if (old_connector_state->crtc != connector_state->crtc ||
+                    old_connector_state->link_status != connector_state->link_status ||
+                    to_nv_drm_connector_state(old_connector_state)->color_format !=
+                        to_nv_drm_connector_state(connector_state)->color_format ||
+                    to_nv_drm_connector_state(old_connector_state)->output_bpc !=
+                        to_nv_drm_connector_state(connector_state)->output_bpc) {
+                    any_modeset = true;
+                    break;
+                }
+            }
+        }
+
+        if (any_modeset) {
+            nv_drm_for_each_crtc(crtc, dev) {
+                struct drm_crtc_state *other_state =
+                    drm_atomic_get_crtc_state(state, crtc);
+                if (IS_ERR(other_state)) {
+                    ret = PTR_ERR(other_state);
+                    goto done;
+                }
+                if (other_state->active) {
+                    other_state->mode_changed = true;
+                    ret = drm_atomic_add_affected_planes(state, crtc);
+                    if (ret != 0) {
+                        goto done;
+                    }
+                }
+            }
+        }
+    }
+
     for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 
         /*
@@ -952,6 +1066,29 @@ done:
     return 0;
 }
 
+void nv_drm_drain_pending_flips(struct nv_drm_device *nv_dev, bool wait_first)
+{
+    struct drm_crtc *crtc;
+
+    if (nv_dev == NULL || nv_dev->dev == NULL) {
+        return;
+    }
+
+    nv_drm_for_each_crtc(crtc, nv_dev->dev) {
+        struct nv_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+        if (wait_first && !list_empty(&nv_crtc->flip_list)) {
+            wait_event_timeout(nv_dev->flip_event_wq,
+                               list_empty(&nv_crtc->flip_list),
+                               HZ);
+        }
+
+        while (!list_empty(&nv_crtc->flip_list)) {
+            __nv_drm_handle_flip_event(nv_crtc);
+        }
+    }
+}
+
 void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
                                  NvU32 head, NvU32 plane)
 {
@@ -960,6 +1097,19 @@ void nv_drm_handle_flip_occurred(struct nv_drm_device *nv_dev,
     if (NV_DRM_WARN(nv_crtc == NULL)) {
         return;
     }
+
+    spin_lock(&nv_crtc->flip_list_lock);
+    if (nv_crtc->inherited_spurious_flips > 0 &&
+        list_empty(&nv_crtc->flip_list)) {
+        if (nv_crtc->inherited_spurious_until == 0 ||
+            time_before(jiffies, nv_crtc->inherited_spurious_until)) {
+            nv_crtc->inherited_spurious_flips--;
+            spin_unlock(&nv_crtc->flip_list_lock);
+            return;
+        }
+        nv_crtc->inherited_spurious_flips = 0;
+    }
+    spin_unlock(&nv_crtc->flip_list_lock);
 
     __nv_drm_handle_flip_event(nv_crtc);
 }

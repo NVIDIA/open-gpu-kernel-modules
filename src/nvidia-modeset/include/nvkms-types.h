@@ -1148,7 +1148,12 @@ typedef struct _NVEvoDevRec {
      * TODO: Remove this in favor of passing a parameter explicitly to the
      * functions that use it.
      */
-    NvBool              skipConsoleRestore       : 1;
+    NvBool              skipConsoleRestore              : 1;
+    NvBool              preQuiesceSkipConsoleRestore    : 1;
+    NvBool              preQuiesceHandleConsoleHotplugs : 1;
+    NvBool              seamlessKexecPreQuiesceValid    : 1;
+    NvBool              seamlessKexecHandover           : 1;
+    NvBool              seamlessKexecInherited          : 1;
     /*
      * Indicates that hotplug events that occur while NVKMS is the modeset owner
      * should trigger console restore modesets.
@@ -2043,6 +2048,16 @@ typedef struct _NVDispApiHeadStateEvoRec {
     } flipOccurredEvent[NVKMS_MAX_LAYERS_PER_HEAD];
 
     NvU32 rmVBlankCallbackHandle;
+
+    /*
+     * Hardware-inherited active mode read from ARMED core state on incoming
+     * seamless kexec takeover (when seamless_kexec_display=1).
+     */
+    struct {
+        NvBool valid;
+        NVDpyId dpyId;
+        struct NvKmsMode mode;
+    } inheritedMode;
 
     NvBool hs10bpcHint : 1;
 
