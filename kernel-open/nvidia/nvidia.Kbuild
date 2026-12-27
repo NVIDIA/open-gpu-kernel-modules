@@ -172,6 +172,7 @@ NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_map_ops_has_map_phys
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_ops_has_map
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_ops_has_map_atomic
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_attachment_has_peer2peer
+NV_CONFTEST_FUNCTION_COMPILE_TESTS += dma_buf_map_sgt
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += devm_clk_bulk_get_all
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += thermal_zone_for_each_trip
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += thermal_bind_cdev_to_trip
