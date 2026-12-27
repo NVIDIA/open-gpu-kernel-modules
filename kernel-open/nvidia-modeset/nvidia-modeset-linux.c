@@ -1511,7 +1511,10 @@ static void nvkms_close_pm_locked(struct nvkms_per_open *popen)
     popen->data = NULL;
 
     up(&nvkms_lock);
+}
 
+static void nvkms_free_popen(struct nvkms_per_open *popen)
+{
     if (popen->type == NVKMS_CLIENT_KERNEL_SPACE) {
         /*
          * Flush any outstanding nvkms_kapi_event_kthread_q_callback() work
@@ -1526,6 +1529,9 @@ static void nvkms_close_pm_locked(struct nvkms_per_open *popen)
          * safe: if any nvkms_kapi_event_kthread_q_callback()-initiated work
          * attempts to call back into NVKMS, the popen->data==NULL check in
          * nvkms_ioctl_common() should reject the request.
+         *
+         * Don't hold nvkms_pm_lock here. The work items take it for reading,
+         * which blocks if nvkms_suspend() is already waiting for the lock.
          */
 
         nv_kthread_q_flush(&nvkms_kthread_q);
@@ -1543,6 +1549,8 @@ static void nvkms_close_pm_unlocked(void *data)
     nvkms_close_pm_locked(popen);
 
     nvkms_read_unlock_pm_lock();
+
+    nvkms_free_popen(popen);
 }
 
 static void nvkms_close_popen(struct nvkms_per_open *popen)
@@ -1550,6 +1558,7 @@ static void nvkms_close_popen(struct nvkms_per_open *popen)
     if (nvkms_read_trylock_pm_lock() == 0) {
         nvkms_close_pm_locked(popen);
         nvkms_read_unlock_pm_lock();
+        nvkms_free_popen(popen);
     } else {
         nv_kthread_q_item_init(&popen->deferred_close_q_item,
                                nvkms_close_pm_unlocked,
