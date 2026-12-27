@@ -537,6 +537,13 @@ NV_STATUS osIsr(
  */
 NvBool osLockShouldToggleInterrupts(OBJGPU *pGpu)
 {
+    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
+
+    if ((nv != NULL) && NV_IS_DEVICE_INACCESSIBLE(nv))
+    {
+        return NV_FALSE;
+    }
+
     if (IS_DCE_CLIENT(pGpu))
     {
         return NV_TRUE;
@@ -603,6 +610,11 @@ static void RmIsrBottomHalf(
     NvU8 stackAllocator[TLS_ISR_ALLOCATOR_SIZE]; // ISR allocations come from this buffer
     PORT_MEM_ALLOCATOR *pIsrAllocator;
 
+    if (pGpu == NULL)
+    {
+        return;
+    }
+
     pIsrAllocator = portMemAllocatorCreateOnExistingBlock(stackAllocator, sizeof(stackAllocator));
     tlsIsrInit(pIsrAllocator);
 
@@ -613,6 +625,21 @@ static void RmIsrBottomHalf(
     //
     osGetCurrentThread(&threadId);
     rmDeviceGpuLockSetOwner(pGpu, threadId);
+
+    if (NV_IS_DEVICE_INACCESSIBLE(pNv))
+    {
+        //
+        // The GPU became inaccessible (e.g., fatal PCIe AER/DPC containment or
+        // surprise removal) after the top-half ISR acquired the GPU lock and
+        // scheduled this bottom half. Release the lock ownership cleanly
+        // without servicing hardware interrupts or running deferred HW work.
+        //
+        rmDeviceGpuLocksRelease(pGpu, GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK, NULL);
+
+        tlsIsrDestroy(pIsrAllocator);
+        portMemAllocatorRelease(pIsrAllocator);
+        return;
+    }
 
     {
         threadStateInitISRAndDeferredIntHandler(pGpu->pDpcThreadState, pGpu,
@@ -662,7 +689,12 @@ static void RmIsrBottomHalf(
     }
 
     // UNLOCK: release GPUs lock
-    rmDeviceGpuLocksReleaseAndThreadStateFreeDeferredIntHandlerOptimized(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+    {
+        NvU32 releaseFlags = NV_IS_DEVICE_INACCESSIBLE(pNv) ?
+            GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK : GPUS_LOCK_FLAGS_NONE;
+
+        rmDeviceGpuLocksReleaseAndThreadStateFreeDeferredIntHandlerOptimized(pGpu, releaseFlags, NULL);
+    }
 
     tlsIsrDestroy(pIsrAllocator);
     portMemAllocatorRelease(pIsrAllocator);

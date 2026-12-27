@@ -112,6 +112,9 @@ typedef struct
 // Additionally acquire the GPU alloc lock (implied if locking all GPUs)
 // to prevent the set of lockable GPUs from changing
 #define GPU_LOCK_FLAGS_LOCK_ALLOC                       NVBIT(2)
+// Release lock ownership without running deferred hardware work (used when
+// the GPU is already inaccessible, e.g. PCIe AER/DPC or surprise removal)
+#define GPU_LOCK_FLAGS_SKIP_DEFERRED_WORK               NVBIT(3)
 
 //
 // RM Lock Related Functions
