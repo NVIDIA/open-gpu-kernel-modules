@@ -2486,6 +2486,25 @@ nv_pci_error_detected
     }
 
     //
+    // In Linux 6.18+, pcie_do_recovery() invokes report_perm_failure_detected()
+    // with pci_channel_io_perm_failure whenever recovery fails, including after
+    // a non-fatal error when another function (such as snd_hda_intel) has no
+    // error_detected callback. In that case no link reset occurred, the channel
+    // was never frozen, and pci_dev->error_state remains pci_channel_io_normal.
+    // Leave the GPU accessible unless the channel is frozen/offline or the GPU
+    // is already marked inaccessible (for example, after a fatal error whose
+    // slot_reset restored error_state to normal).
+    //
+    if ((state == pci_channel_io_perm_failure) &&
+        (READ_ONCE(pci_dev->error_state) == pci_channel_io_normal) &&
+        !NV_IS_DEVICE_INACCESSIBLE(nv))
+    {
+        NV_DEV_PRINTF(NV_DBG_WARNINGS, nv,
+                      "Nonfatal PCIe error recovery aborted without link reset; keeping GPU accessible\n");
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
+
+    //
     // The GPU is off the bus. Fence RM API entry before anything else can
     // touch the device; see NV_IS_DEVICE_INACCESSIBLE().
     //
