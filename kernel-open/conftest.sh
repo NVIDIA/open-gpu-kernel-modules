@@ -2554,6 +2554,19 @@ compile_test() {
             fi
         ;;
 
+        dma_buf_map_sgt)
+            #
+            # Determine if dma_buf_map_sgt() is present (renamed from
+            # dma_buf_map_attachment() in Linux 7.5).
+            #
+            CODE="
+            #include <linux/dma-buf.h>
+            void conftest_dma_buf_map_sgt(void) {
+                dma_buf_map_sgt();
+            }"
+            compile_check_conftest "$CODE" "NV_DMA_BUF_MAP_SGT_PRESENT" "" "functions"
+        ;;
+
         dma_buf_supports_dynamic_importer)
             #
             # Determine if a move_notify() callback is present in struct

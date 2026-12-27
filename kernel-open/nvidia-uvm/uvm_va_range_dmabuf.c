@@ -42,6 +42,11 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 
+#if defined(NV_DMA_BUF_MAP_SGT_PRESENT)
+#define dma_buf_map_attachment dma_buf_map_sgt
+#define dma_buf_unmap_attachment dma_buf_unmap_sgt
+#endif
+
 // Mutable iterator data state passed to uvm_dma_buf_pte_maker()
 typedef struct {
     uvm_gpu_t *mapping_gpu;

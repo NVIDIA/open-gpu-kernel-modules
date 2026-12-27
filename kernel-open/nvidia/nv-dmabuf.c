@@ -25,6 +25,11 @@
 
 #if defined(CONFIG_DMA_SHARED_BUFFER)
 
+#if defined(NV_DMA_BUF_MAP_SGT_PRESENT)
+#define dma_buf_map_attachment dma_buf_map_sgt
+#define dma_buf_unmap_attachment dma_buf_unmap_sgt
+#endif
+
 typedef struct nv_dma_buf_mem_handle
 {
     // Memory handle, offset and size
