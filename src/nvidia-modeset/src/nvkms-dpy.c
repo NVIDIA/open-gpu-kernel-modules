@@ -764,6 +764,7 @@ static void ReadAndApplyEdidEvo(
          */
         ApplyNewEdid(pDpyEvo, &edid, pParsedEdid, TRUE /* bSendHdmiCapsToRm */,
                      &infoString);
+        nvHdmiDpRefreshEld(pDpyEvo);
     } else {
         nvFree(edid.buffer);
 
