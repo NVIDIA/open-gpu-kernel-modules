@@ -635,6 +635,25 @@ void ConnectorImpl::processNewDevice(const ProcessNewDeviceParams &params)
 
     // Complete match, make sure its marked as plugged
     existingDev->plugged = true;
+
+    //
+    // A sink that was asleep when it was first detected can report a lower
+    // DPCD revision than it really supports (see the SINK_COUNT_ESI check in
+    // dp_configcaps.cpp).  When the same sink comes back, the device object is
+    // reused, so take the revision from this detection instead of keeping
+    // the one cached at creation; otherwise checks such as
+    // nvDpyIsHDRCapable() keep seeing the stale value until the sink is
+    // physically unplugged.
+    //
+    if (existingDev->dpcdRevisionMajor != device.dpcdRevisionMajor ||
+        existingDev->dpcdRevisionMinor != device.dpcdRevisionMinor)
+    {
+        DP_PRINTF(DP_NOTICE, "DPCONN> DPCD revision of existing device updated: %u.%u -> %u.%u",
+                  existingDev->dpcdRevisionMajor, existingDev->dpcdRevisionMinor,
+                  device.dpcdRevisionMajor, device.dpcdRevisionMinor);
+        existingDev->dpcdRevisionMajor = device.dpcdRevisionMajor;
+        existingDev->dpcdRevisionMinor = device.dpcdRevisionMinor;
+    }
     if (existingDev->isActive())
         existingDev->activeGroup->update(existingDev, true);
 
