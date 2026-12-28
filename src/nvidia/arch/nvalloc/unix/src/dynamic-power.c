@@ -172,6 +172,7 @@ static void RmScheduleCallbackToIndicateIdle(OBJGPU *);
 static NvBool RmCheckForGcxSupportOnCurrentState(OBJGPU *);
 static void RmScheduleCallbackToRemoveIdleHoldoff(OBJGPU *);
 static void RmQueueIdleSustainedWorkitem(OBJGPU *);
+static void RmNotifyClientAboutHotplug(nv_state_t *);
 
 /*!
  * @brief Wrapper that checks lock order for the dynamic power mutex.  Locking
@@ -2853,6 +2854,16 @@ NV_STATUS NV_API_CALL rm_transition_dynamic_power(
     if (nv->client_managed_console && !nv->sysmem_mapped_console)
     {
         os_enable_console_access();
+    }
+
+    //
+    // A display hot-plug that wakes the GPU can be missed while it resumes, and
+    // not all SBIOSes send ACPI_VIDEO_NOTIFY_PROBE for it. Have the client
+    // re-check the connected displays.
+    //
+    if (!bEnter && (status == NV_OK))
+    {
+        RmNotifyClientAboutHotplug(nv);
     }
 
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
