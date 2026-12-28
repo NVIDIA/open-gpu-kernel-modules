@@ -2375,7 +2375,11 @@ done:
             unmapParams.hClient = pParams->hClient;
             unmapParams.hMapper = pParams->hMapper;
             unmapParams.hDevice = pParams->hDevice;
+            // In RM, use the zero-initialized NVOS47 flags for rollback.
+            // NVOS46 access bits must not defer TLB invalidation.
+#if RS_STANDALONE
             unmapParams.flags = pParams->flags;
+#endif
             unmapParams.dmaOffset = pParams->dmaOffset;
             unmapParams.size = pParams->length;
             unmapParams.hMappable = pParams->hMappable;

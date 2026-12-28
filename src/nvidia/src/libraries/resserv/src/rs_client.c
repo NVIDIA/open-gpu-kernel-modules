@@ -1288,8 +1288,11 @@ _unmapInterMapping
     params.hMapper = pMapperRef->hResource;
     params.hDevice = pMapping->pContextRef->hResource;
 
-    // This is a bug. Passing NVOS46 flags to virtmemUnmap which checks against NVOS47 flags.
+    // In RM, leave unmap flags zero: NVOS46 READ_ONLY would request
+    // deferred TLB invalidation in NVOS47 during automatic cleanup.
+#if RS_STANDALONE
     params.flags = pMapping->flags;
+#endif
     params.dmaOffset = pMapping->dmaOffset;
     params.size = 0;
     params.pMemDesc = pMapping->pMemDesc;
