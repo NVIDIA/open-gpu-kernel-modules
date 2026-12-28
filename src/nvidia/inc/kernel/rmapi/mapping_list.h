@@ -193,6 +193,7 @@ RsCpuMapping       *CliFindMappingInClient          (NvHandle, NvHandle, NvP64);
 
 // DMA Mappings
 NV_STATUS           intermapCreateDmaMapping        (RsClient *, VirtualMemory *, PCLI_DMA_MAPPING_INFO *, NvU32, NvU32);
+NV_STATUS           intermapPrepareDmaNode          (PCLI_DMA_MAPPING_INFO, NvU64, PNODE *);
 NV_STATUS           intermapRegisterDmaMapping      (RsClient *, VirtualMemory *, PCLI_DMA_MAPPING_INFO,  NvU64);
 NV_STATUS           intermapDelDmaMapping           (RsClient *, VirtualMemory *, NvU64);
 void                intermapFreeDmaMapping          (PCLI_DMA_MAPPING_INFO);
