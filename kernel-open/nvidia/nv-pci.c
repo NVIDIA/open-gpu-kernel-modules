@@ -1711,6 +1711,15 @@ static void nv_pci_remove_helper(struct pci_dev *pci_dev, bool block_if_gpu_in_u
 
     nv_linux_remove_device_locked(nvl);
 
+    /*
+     * nvidia_resume() is not going to run for this GPU anymore, so balance
+     * the nvidia_modeset_suspend() call from nvidia_suspend() here.
+     */
+    if ((nv->flags & NV_FLAG_SUSPENDED) != 0)
+    {
+        nvidia_modeset_resume(nv->gpu_id);
+    }
+
     rm_notify_gpu_removal(sp, nv);
 
     /*
