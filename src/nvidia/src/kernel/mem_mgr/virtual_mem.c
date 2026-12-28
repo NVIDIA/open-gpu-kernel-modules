@@ -1546,6 +1546,9 @@ virtmemUnmapFrom_IMPL
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoRight = NULL;
     NvBool                bDmaMappingInfoRightRegistered = NV_FALSE;
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoUnmap = NULL;
+    PNODE                 pOriginalNode = NULL;
+    PNODE                 pLeftNode = NULL;
+    PNODE                 pRightNode = NULL;
 
     CLI_DMA_MAPPING_INFO *pDmaMappingInfo   = NULL;
 
@@ -1669,6 +1672,52 @@ virtmemUnmapFrom_IMPL
                                 pDmaMappingInfoUnmap->DmaOffset - pDmaMappingInfo->DmaOffset,
                                 pParams->size),
             failed);
+
+        //
+        // For local, non-peer NV50 splits, prepare all tree storage before
+        // dmaFreeMap. ResServ can still restore its original record here.
+        // Keep the entire old interval visible until the unmap returns.
+        //
+        if (pVirtualMemory->bReserveVaOnAlloc && !pMemory->bRpcAlloc &&
+            !pDmaMappingInfo->bP2P &&
+            FLD_TEST_DRF(OS46, _FLAGS, _P2P_ENABLE, _NONE, pDmaMappingInfo->Flags))
+        {
+            NV_ASSERT_OK_OR_GOTO(status,
+                btreeSearch(dmaOffset, &pOriginalNode, pVirtualMemory->pDmaMappingList),
+                failed);
+
+            if (pDmaMappingInfoLeft != NULL)
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                    intermapPrepareDmaNode(pDmaMappingInfoLeft, pDmaMappingInfoLeft->DmaOffset,
+                                           &pLeftNode),
+                    failed);
+            }
+            if (pDmaMappingInfoRight != NULL)
+            {
+                NV_ASSERT_OK_OR_GOTO(status,
+                    intermapPrepareDmaNode(pDmaMappingInfoRight, pDmaMappingInfoRight->DmaOffset,
+                                           &pRightNode),
+                    failed);
+            }
+
+            // Check the actual aligned tree keys, not just the byte ranges.
+            if ((pOriginalNode->Data != pDmaMappingInfo) ||
+                ((pLeftNode != NULL) &&
+                 ((pLeftNode->keyStart < pOriginalNode->keyStart) ||
+                  (pLeftNode->keyEnd > pOriginalNode->keyEnd) ||
+                  (pLeftNode->keyStart > pLeftNode->keyEnd))) ||
+                ((pRightNode != NULL) &&
+                 ((pRightNode->keyStart < pOriginalNode->keyStart) ||
+                  (pRightNode->keyEnd > pOriginalNode->keyEnd) ||
+                  (pRightNode->keyStart > pRightNode->keyEnd))) ||
+                ((pLeftNode != NULL) && (pRightNode != NULL) &&
+                 (pLeftNode->keyEnd >= pRightNode->keyStart)))
+            {
+                status = NV_ERR_INVALID_ARGUMENT;
+                goto failed;
+            }
+        }
     }
 
     if (!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu))
@@ -1683,15 +1732,43 @@ virtmemUnmapFrom_IMPL
         }
     }
 
+    //
+    // The prepared keys are disjoint subsets of the original interval.
+    // With serialized writers btreeInsert cannot collide or allocate.
+    // Leave DevMemoryTable linked even when replacing the only mapping.
+    //
+    if (pOriginalNode != NULL)
+    {
+        NV_ASSERT_OK(btreeUnlink(pOriginalNode, &pVirtualMemory->pDmaMappingList));
+        if (pLeftNode != NULL)
+        {
+            NV_ASSERT_OK(btreeInsert(pLeftNode, &pVirtualMemory->pDmaMappingList));
+            bDmaMappingInfoLeftRegistered = NV_TRUE;
+        }
+        if (pRightNode != NULL)
+        {
+            NV_ASSERT_OK(btreeInsert(pRightNode, &pVirtualMemory->pDmaMappingList));
+            bDmaMappingInfoRightRegistered = NV_TRUE;
+        }
+    }
+
     // free memory descriptor
     memdescFree(pDmaMappingInfo->pMemDesc);
     memdescDestroy(pDmaMappingInfo->pMemDesc);
     pDmaMappingInfo->pMemDesc = NULL;
 
     // delete client dma mapping
-    intermapDelDmaMapping(pClient, pVirtualMemory, pDmaMappingInfo->DmaOffset);
+    if (pOriginalNode != NULL)
+    {
+        portMemFree(pOriginalNode);
+        intermapFreeDmaMapping(pDmaMappingInfo);
+    }
+    else
+    {
+        intermapDelDmaMapping(pClient, pVirtualMemory, pDmaMappingInfo->DmaOffset);
+    }
 
-    if (pDmaMappingInfoLeft != NULL)
+    if (pDmaMappingInfoLeft != NULL && !bDmaMappingInfoLeftRegistered)
     {
         NV_ASSERT_OK_OR_GOTO(status,
             intermapRegisterDmaMapping(pClient, pVirtualMemory, pDmaMappingInfoLeft,
@@ -1700,7 +1777,7 @@ virtmemUnmapFrom_IMPL
         bDmaMappingInfoLeftRegistered = NV_TRUE;
     }
 
-    if (pDmaMappingInfoRight != NULL)
+    if (pDmaMappingInfoRight != NULL && !bDmaMappingInfoRightRegistered)
     {
         NV_ASSERT_OK_OR_GOTO(status,
             intermapRegisterDmaMapping(pClient, pVirtualMemory, pDmaMappingInfoRight,
@@ -1719,6 +1796,11 @@ failed:
 
     if (status != NV_OK)
     {
+        if (pLeftNode != NULL && !bDmaMappingInfoLeftRegistered)
+            portMemFree(pLeftNode);
+        if (pRightNode != NULL && !bDmaMappingInfoRightRegistered)
+            portMemFree(pRightNode);
+
         if (pDmaMappingInfoLeft != NULL)
         {
             memdescFree(pDmaMappingInfoLeft->pMemDesc);
