@@ -1457,11 +1457,71 @@ static void RmSetELDAudioCaps(
 
 }
 
+/*
+ * If audio device is enabled (pHeadState->audio.enabled == TRUE) then
+ * invalidate ELD buffer before disabling audio.
+ */
+static void InvalidateHeadEld(const NVDispEvoRec *pDispEvo,
+                              const NvU32 head, const NvU32 deviceEntry)
+{
+    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
+
+    if (pHeadState->audio.enabled) {
+        RmSetELDAudioCaps(pDispEvo,
+                          pConnectorEvo,
+                          pHeadState->activeRmId,
+                          deviceEntry,
+                          0 /* maxFreqSupported */,
+                          NULL /* pEld */,
+                          NV_ELD_PRE_MODESET);
+
+        if (nvConnectorUsesDPLib(pConnectorEvo)) {
+            SetDpAudioEnable(pDispEvo, head, FALSE /* enable */);
+        }
+    }
+    nvHdmiReportExtconAudioState(pConnectorEvo, FALSE);
+}
+
+/*
+ * If audio device is enabled (pHeadState->audio.enabled == TRUE) then
+ * populate ELD buffer after enabling audio, otherwise make sure to remove
+ * corresponding audio device.
+ */
+static void PublishHeadEld(const NVDispEvoRec *pDispEvo,
+                           const NvU32 head, const NvU32 deviceEntry)
+{
+    const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
+    NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
+
+    if (pHeadState->audio.enabled) {
+        if (nvConnectorUsesDPLib(pConnectorEvo)) {
+            SetDpAudioEnable(pDispEvo, head, TRUE /* enable */);
+        }
+
+        RmSetELDAudioCaps(pDispEvo,
+                          pConnectorEvo,
+                          pHeadState->activeRmId,
+                          deviceEntry,
+                          pHeadState->audio.maxFreqSupported,
+                          &pHeadState->audio.eld,
+                          NV_ELD_POST_MODESET);
+    } else {
+        RmSetELDAudioCaps(pDispEvo,
+                          pConnectorEvo,
+                          nvDpyIdToNvU32(pConnectorEvo->displayId),
+                          deviceEntry,
+                          0 /* maxFreqSupported */,
+                          NULL /* pEld */,
+                          NV_ELD_POWER_ON_RESET);
+    }
+    nvHdmiReportExtconAudioState(pConnectorEvo, pHeadState->audio.enabled);
+}
+
 void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *pDispEvo,
                                 const NvU32 head, const NvBool enable)
 {
     const NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
-    NVConnectorEvoRec *pConnectorEvo = pHeadState->pConnectorEvo;
     const NvU32 deviceEntry = GetAudioDeviceEntry(pDispEvo, head);
 
     /*
@@ -1475,26 +1535,9 @@ void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *pDispEvo,
         return;
     }
 
+    /* This is pre modeset code path. */
     if (!enable) {
-        /*
-         * This is pre modeset code path. If audio device is enabled
-         * (pHeadState->audio.enabled == TRUE) then invalidate ELD buffer
-         * before disabling audio.
-         */
-        if (pHeadState->audio.enabled) {
-            RmSetELDAudioCaps(pDispEvo,
-                              pConnectorEvo,
-                              pHeadState->activeRmId,
-                              deviceEntry,
-                              0 /* maxFreqSupported */,
-                              NULL /* pEld */,
-                              NV_ELD_PRE_MODESET);
-
-            if (nvConnectorUsesDPLib(pConnectorEvo)) {
-                SetDpAudioEnable(pDispEvo, head, FALSE /* enable */);
-            }
-        }
-        nvHdmiReportExtconAudioState(pConnectorEvo, FALSE);
+        InvalidateHeadEld(pDispEvo, head, deviceEntry);
     }
 
     if (pHeadState->audio.isAudioOverHdmi) {
@@ -1503,36 +1546,54 @@ void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *pDispEvo,
         SendHdmiGcp(pDispEvo, head, !enable /* avmute */);
     }
 
+    /* This is post modeset code path. */
     if (enable) {
-        /*
-         * This is post modeset code path. If audio device is enabled
-         * (pHeadState->audio.enabled == TRUE) then populate ELD buffer after
-         * enabling audio, otherwise make sure to remove corresponding audio
-         * device.
-         */
-        if (pHeadState->audio.enabled) {
-            if (nvConnectorUsesDPLib(pConnectorEvo)) {
-                SetDpAudioEnable(pDispEvo, head, TRUE /* enable */);
-            }
-
-            RmSetELDAudioCaps(pDispEvo,
-                              pConnectorEvo,
-                              pHeadState->activeRmId,
-                              deviceEntry,
-                              pHeadState->audio.maxFreqSupported,
-                              &pHeadState->audio.eld,
-                              NV_ELD_POST_MODESET);
-        } else {
-            RmSetELDAudioCaps(pDispEvo,
-                              pConnectorEvo,
-                              nvDpyIdToNvU32(pConnectorEvo->displayId),
-                              deviceEntry,
-                              0 /* maxFreqSupported */,
-                              NULL /* pEld */,
-                              NV_ELD_POWER_ON_RESET);
-        }
-        nvHdmiReportExtconAudioState(pConnectorEvo, pHeadState->audio.enabled);
+        PublishHeadEld(pDispEvo, head, deviceEntry);
     }
+}
+
+/*
+ * Rebuild the ELD of the head driving pDpyEvo after its EDID changed. Sinks
+ * can change their audio capabilities while connected, e.g. when a TV wakes
+ * from standby, and the ELD is otherwise only rebuilt on modeset.
+ */
+void nvHdmiDpRefreshEld(const NVDpyEvoRec *pDpyEvo)
+{
+    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
+    const NvU32 head = nvGetPrimaryHwHead(pDispEvo, pDpyEvo->apiHead);
+    NVDispHeadStateEvoRec *pHeadState;
+    NVDispHeadAudioStateEvoRec audio;
+    NvU32 deviceEntry;
+
+    if ((head == NV_INVALID_HEAD) || !pDpyEvo->parsedEdid.valid) {
+        return;
+    }
+
+    pHeadState = &pDispEvo->headState[head];
+
+    if (!pHeadState->audio.supported) {
+        return;
+    }
+
+    nvHdmiDpConstructHeadAudioState(pHeadState->activeRmId, pDpyEvo, &audio);
+
+    /* Changing between HDMI and DVI signaling needs a modeset. */
+    if (audio.isAudioOverHdmi != pHeadState->audio.isAudioOverHdmi) {
+        return;
+    }
+
+    if ((audio.enabled == pHeadState->audio.enabled) &&
+        (audio.maxFreqSupported == pHeadState->audio.maxFreqSupported) &&
+        (nvkms_memcmp(&audio.eld, &pHeadState->audio.eld,
+                      sizeof(audio.eld)) == 0)) {
+        return;
+    }
+
+    deviceEntry = GetAudioDeviceEntry(pDispEvo, head);
+
+    InvalidateHeadEld(pDispEvo, head, deviceEntry);
+    pHeadState->audio = audio;
+    PublishHeadEld(pDispEvo, head, deviceEntry);
 }
 
 /*
