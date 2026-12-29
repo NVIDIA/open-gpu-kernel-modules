@@ -198,10 +198,12 @@ nv_drm_add_encoder(struct drm_device *dev, NvKmsKapiDisplay hDisplay)
 
     /* Create and add drm encoder */
 
+    mutex_lock(&nv_dev->encoder_lock);
     encoder = nv_drm_encoder_new(dev,
                                  displayInfo->handle,
                                  connectorInfo->signalFormat,
                                  get_crtc_mask(dev, displayInfo->headMask));
+    mutex_unlock(&nv_dev->encoder_lock);
 
     if (IS_ERR(encoder)) {
         ret = PTR_ERR(encoder);
@@ -236,21 +238,28 @@ nv_drm_add_encoder(struct drm_device *dev, NvKmsKapiDisplay hDisplay)
 
     nv_encoder = to_nv_encoder(encoder);
 
-    mutex_lock(&dev->mode_config.mutex);
+    /*
+     * Publish the connector to the event handlers.  The display event
+     * handlers look encoders up under encoder_lock, so this assignment must
+     * happen under the same lock.  nv_drm_connector_mark_connection_status_dirty()
+     * only uses an atomic, so it needs no lock.
+     */
 
+    mutex_lock(&nv_dev->encoder_lock);
     nv_encoder->nv_connector = to_nv_connector(connector);
+    mutex_unlock(&nv_dev->encoder_lock);
 
-    nv_drm_connector_mark_connection_status_dirty(nv_encoder->nv_connector);
-
-    mutex_unlock(&dev->mode_config.mutex);
+    nv_drm_connector_mark_connection_status_dirty(to_nv_connector(connector));
 
     goto done;
 
 failed_connector_encoder_attach:
 
+    mutex_lock(&nv_dev->encoder_lock);
     drm_encoder_cleanup(encoder);
+    mutex_unlock(&nv_dev->encoder_lock);
 
-    nv_drm_free(encoder);
+    nv_drm_free(to_nv_encoder(encoder));
 
 done:
 
@@ -265,10 +274,14 @@ done:
  * The display event handlers below run on the NVKMS event thread, which is
  * also the only thread that delivers flip events.  They must not wait for a
  * DRM lock: a blocking atomic commit can hold a modeset lock while it waits
- * for a flip event from this thread.  Encoders are added at device load,
- * from this thread for a dynamic (MST) display, and removed at unload after
- * event handling has been disabled; all of those paths hold nv_dev->lock,
- * which nv_drm_event_callback() holds while calling these handlers.
+ * for a flip event from this thread.  Encoders are added at device load and
+ * from dynamic_display_event_work for a dynamic (MST) display, and removed at
+ * unload after event handling has been disabled and the workers cancelled.
+ * All encoder list updates hold nv_dev->encoder_lock, and so does the lookup
+ * below.  The event thread therefore waits only for encoder_lock, which is
+ * never held while waiting for a DRM modeset lock.
+ *
+ * Caller must hold nv_dev->encoder_lock.
  */
 static inline struct nv_drm_encoder*
 get_nv_encoder_from_nvkms_display(struct drm_device *dev,
@@ -279,7 +292,8 @@ get_nv_encoder_from_nvkms_display(struct drm_device *dev,
     nv_drm_for_each_encoder(encoder, dev) {
         struct nv_drm_encoder *nv_encoder = to_nv_encoder(encoder);
 
-        if (nv_encoder->hDisplay == hDisplay) {
+        if (nv_encoder->hDisplay == hDisplay &&
+            nv_encoder->nv_connector != NULL) {
             return nv_encoder;
         }
     }
@@ -287,19 +301,34 @@ get_nv_encoder_from_nvkms_display(struct drm_device *dev,
     return NULL;
 }
 
+static struct nv_drm_connector*
+get_nv_connector_from_nvkms_display(struct nv_drm_device *nv_dev,
+                                    NvKmsKapiDisplay hDisplay)
+{
+    struct nv_drm_encoder *nv_encoder;
+    struct nv_drm_connector *nv_connector = NULL;
+
+    mutex_lock(&nv_dev->encoder_lock);
+    nv_encoder = get_nv_encoder_from_nvkms_display(nv_dev->dev, hDisplay);
+    if (nv_encoder != NULL) {
+        nv_connector = nv_encoder->nv_connector;
+    }
+    mutex_unlock(&nv_dev->encoder_lock);
+
+    return nv_connector;
+}
+
 void nv_drm_handle_display_change(struct nv_drm_device *nv_dev,
                                   NvKmsKapiDisplay hDisplay)
 {
-    struct drm_device *dev = nv_dev->dev;
-    struct nv_drm_encoder *nv_encoder = NULL;
+    struct nv_drm_connector *nv_connector;
 
-    nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
-
-    if (nv_encoder == NULL) {
+    nv_connector = get_nv_connector_from_nvkms_display(nv_dev, hDisplay);
+    if (nv_connector == NULL) {
         return;
     }
 
-    nv_drm_connector_mark_connection_status_dirty(nv_encoder->nv_connector);
+    nv_drm_connector_mark_connection_status_dirty(nv_connector);
 
     schedule_delayed_work(&nv_dev->hotplug_event_work, 0);
 }
@@ -308,11 +337,10 @@ void nv_drm_handle_display_cp_change(struct nv_drm_device *nv_dev,
                                      NvKmsKapiDisplay hDisplay,
                                      enum NvKmsContentProtection cp)
 {
-    struct drm_device *dev = nv_dev->dev;
-    struct nv_drm_encoder *nv_encoder = NULL;
+    struct nv_drm_connector *nv_connector;
 
-    nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
-    if (nv_encoder == NULL) {
+    nv_connector = get_nv_connector_from_nvkms_display(nv_dev, hDisplay);
+    if (nv_connector == NULL) {
         return;
     }
 
@@ -322,8 +350,8 @@ void nv_drm_handle_display_cp_change(struct nv_drm_device *nv_dev,
      * lock, so that this thread stays free to deliver flip events.
      */
     mutex_lock(&nv_dev->cp_lock);
-    nv_encoder->nv_connector->cp = cp;
-    nv_encoder->nv_connector->cp_event_pending = true;
+    nv_connector->cp = cp;
+    nv_connector->cp_event_pending = true;
     mutex_unlock(&nv_dev->cp_lock);
     schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
 }
@@ -332,11 +360,10 @@ void nv_drm_handle_display_cp_topology_change(struct nv_drm_device *nv_dev,
                                               NvKmsKapiDisplay hDisplay,
                                               const void *topology)
 {
-    struct drm_device *dev = nv_dev->dev;
-    struct nv_drm_encoder *nv_encoder = NULL;
+    struct nv_drm_connector *nv_connector;
 
-    nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
-    if (nv_encoder == NULL) {
+    nv_connector = get_nv_connector_from_nvkms_display(nv_dev, hDisplay);
+    if (nv_connector == NULL) {
         NV_DRM_DEV_LOG_ERR(nv_dev, "Encoder not found for display %d", hDisplay);
         return;
     }
@@ -346,34 +373,35 @@ void nv_drm_handle_display_cp_topology_change(struct nv_drm_device *nv_dev,
      * and let content_protection_event_work publish it.
      */
     mutex_lock(&nv_dev->cp_lock);
-    memcpy(nv_encoder->nv_connector->cp_topology, topology,
+    memcpy(nv_connector->cp_topology, topology,
            NVKMS_HDCP_TOPOLOGY_SIZE);
-    nv_encoder->nv_connector->cp_topology_pending = true;
+    nv_connector->cp_topology_pending = true;
     mutex_unlock(&nv_dev->cp_lock);
     schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
 }
 
-void nv_drm_handle_dynamic_display_connected(struct nv_drm_device *nv_dev,
-                                             NvKmsKapiDisplay hDisplay)
+/*
+ * Add an encoder for a dynamic (MST) display.  Called from
+ * dynamic_display_event_work, not from the event thread, because
+ * nv_drm_add_encoder() can wait for DRM locks.
+ */
+bool nv_drm_add_dynamic_display(struct nv_drm_device *nv_dev,
+                                NvKmsKapiDisplay hDisplay)
 {
     struct drm_device *dev = nv_dev->dev;
-
-    struct drm_encoder *encoder = NULL;
-    struct nv_drm_encoder *nv_encoder = NULL;
+    struct drm_encoder *encoder;
 
     /*
      * Look for an existing encoder with the same hDisplay and
      * use it if available.
      */
 
-    nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
-
-    if (nv_encoder != NULL) {
+    if (get_nv_connector_from_nvkms_display(nv_dev, hDisplay) != NULL) {
         NV_DRM_DEV_LOG_INFO(
             nv_dev,
             "Encoder with NvKmsKapiDisplay 0x%08x already exists.",
             hDisplay);
-        return;
+        return false;
     }
 
     encoder = nv_drm_add_encoder(dev, hDisplay);
@@ -383,9 +411,38 @@ void nv_drm_handle_dynamic_display_connected(struct nv_drm_device *nv_dev,
             nv_dev,
             "Failed to add encoder for NvKmsKapiDisplay 0x%08x",
             hDisplay);
+        return false;
+    }
+
+    return true;
+}
+
+void nv_drm_handle_dynamic_display_connected(struct nv_drm_device *nv_dev,
+                                             NvKmsKapiDisplay hDisplay)
+{
+    struct nv_drm_dynamic_display_event *event;
+
+    /*
+     * Adding the encoder takes DRM locks, so only record the event here and
+     * let dynamic_display_event_work add the encoder.
+     */
+
+    event = nv_drm_calloc(1, sizeof(*event));
+    if (event == NULL) {
+        NV_DRM_DEV_LOG_ERR(
+            nv_dev,
+            "Failed to allocate a dynamic display event for "
+            "NvKmsKapiDisplay 0x%08x",
+            hDisplay);
         return;
     }
 
-    schedule_delayed_work(&nv_dev->hotplug_event_work, 0);
+    event->hDisplay = hDisplay;
+
+    spin_lock(&nv_dev->dynamic_display_lock);
+    list_add_tail(&event->head, &nv_dev->dynamic_display_list);
+    spin_unlock(&nv_dev->dynamic_display_lock);
+
+    schedule_delayed_work(&nv_dev->dynamic_display_event_work, 0);
 }
 #endif

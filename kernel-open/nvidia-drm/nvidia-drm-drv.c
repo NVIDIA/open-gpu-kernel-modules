@@ -854,6 +854,41 @@ static void nv_drm_handle_content_protection_event_work(struct work_struct *work
     drm_modeset_unlock(&dev->mode_config.connection_mutex);
 }
 
+static void nv_drm_handle_dynamic_display_event_work(struct work_struct *work)
+{
+    struct delayed_work *dwork = to_delayed_work(work);
+    struct nv_drm_device *nv_dev =
+        container_of(dwork, struct nv_drm_device,
+                     dynamic_display_event_work);
+    struct nv_drm_dynamic_display_event *event, *tmp;
+    LIST_HEAD(events);
+    bool added = false;
+
+    /*
+     * Drain the list recorded by the event thread, then add the encoders.
+     * This work item does not take nv_dev->lock, so dev_unload() can cancel
+     * it while holding that lock.  nv_drm_add_dynamic_display() takes
+     * encoder_lock around the encoder insertion, which serializes it with
+     * the event thread's encoder lookups.
+     */
+
+    spin_lock(&nv_dev->dynamic_display_lock);
+    list_splice_init(&nv_dev->dynamic_display_list, &events);
+    spin_unlock(&nv_dev->dynamic_display_lock);
+
+    list_for_each_entry_safe(event, tmp, &events, head) {
+        list_del(&event->head);
+        if (nv_drm_add_dynamic_display(nv_dev, event->hDisplay)) {
+            added = true;
+        }
+        nv_drm_free(event);
+    }
+
+    if (added) {
+        schedule_delayed_work(&nv_dev->hotplug_event_work, 0);
+    }
+}
+
 static int nv_drm_dev_load(struct drm_device *dev)
 {
     struct NvKmsKapiDevice *pDevice;
@@ -1046,6 +1081,8 @@ static int nv_drm_dev_load(struct drm_device *dev)
     INIT_DELAYED_WORK(&nv_dev->hotplug_event_work, nv_drm_handle_hotplug_event);
     INIT_DELAYED_WORK(&nv_dev->content_protection_event_work,
                       nv_drm_handle_content_protection_event_work);
+    INIT_DELAYED_WORK(&nv_dev->dynamic_display_event_work,
+                      nv_drm_handle_dynamic_display_event_work);
     atomic_set(&nv_dev->enable_event_handling, true);
 
     init_waitqueue_head(&nv_dev->flip_event_wq);
@@ -1085,13 +1122,32 @@ static void nv_drm_dev_unload(struct drm_device *dev)
      * Set the flag under nv_dev->lock so that any event callback already
      * holding the lock has finished before we clear it, ensuring no callback
      * can see enable_event_handling=true and call schedule_delayed_work() after
-     * the cancel calls below return.  Neither worker takes nv_dev->lock, so
-     * cancel_delayed_work_sync() cannot deadlock here.
+     * the cancel calls below return.  None of the workers takes nv_dev->lock,
+     * so cancel_delayed_work_sync() cannot deadlock here.
      */
 
     atomic_set(&nv_dev->enable_event_handling, false);
     cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
     cancel_delayed_work_sync(&nv_dev->content_protection_event_work);
+    cancel_delayed_work_sync(&nv_dev->dynamic_display_event_work);
+
+    /*
+     * Free the dynamic display events that were queued but not processed
+     * before the event handling was disabled.
+     */
+    {
+        struct nv_drm_dynamic_display_event *event, *tmp;
+        LIST_HEAD(events);
+
+        spin_lock(&nv_dev->dynamic_display_lock);
+        list_splice_init(&nv_dev->dynamic_display_list, &events);
+        spin_unlock(&nv_dev->dynamic_display_lock);
+
+        list_for_each_entry_safe(event, tmp, &events, head) {
+            list_del(&event->head);
+            nv_drm_free(event);
+        }
+    }
 
     /* Clean up output polling */
 
@@ -2222,6 +2278,9 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
 
     mutex_init(&nv_dev->lock);
     mutex_init(&nv_dev->cp_lock);
+    mutex_init(&nv_dev->encoder_lock);
+    spin_lock_init(&nv_dev->dynamic_display_lock);
+    INIT_LIST_HEAD(&nv_dev->dynamic_display_list);
 
     /* Allocate DRM device */
 

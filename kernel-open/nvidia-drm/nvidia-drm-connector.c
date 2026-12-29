@@ -501,7 +501,9 @@ static int nv_drm_connector_atomic_get_property(
         *val = nv_connector_state->output_bpc;
         return 0;
     } else if (property == nv_dev->nv_hdcp_level_property) {
+        mutex_lock(&nv_dev->cp_lock);
         *val = nv_conn->cp;
+        mutex_unlock(&nv_dev->cp_lock);
         return 0;
     }
 
