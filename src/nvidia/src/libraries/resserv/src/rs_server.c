@@ -32,8 +32,8 @@
 
 #if !RS_STANDALONE
 #include "os/os.h"
-#include "gpu/mem_mgr/mem_desc.h"
 #include "rmapi/resource.h"
+#include "rmapi/rmapi_specific.h"
 #endif
 
 // Describes types of clients to find when getting client entries
@@ -2436,46 +2436,6 @@ serverInterUnmapMapping
     NvBool          bNewMappingLeftAdded  = NV_FALSE;
     NvBool          bNewMappingRightAdded = NV_FALSE;
 
-#if !RS_STANDALONE
-    //
-    // The client-side inter-mapping table is keyed on page aligned ranges and
-    // cannot represent a fragment which starts or ends in the middle of a
-    // page.  Round the unmap request to the mapping's page boundaries before
-    // splitting it below, so that the left/right fragments we re-register here
-    // line up exactly with what the client side will actually unmap.  Without
-    // this, a sub-page partial unmap leaves a byte sized fragment in the
-    // server table that is never removed on the client side, and a later
-    // mapping reusing the same dmaOffset fails with a spurious
-    // "Duplicate inter mapping".
-    //
-    if (bPartialUnmap && (pMapping->pMemDesc != NULL))
-    {
-        NvU64 pageSize = memdescGetPageSize((MEMORY_DESCRIPTOR *)pMapping->pMemDesc, AT_GPU);
-
-        if ((pageSize > 1) && (0 == (pageSize & (pageSize - 1))))
-        {
-            NvU64 mapLo   = pMapping->dmaOffset;
-            NvU64 mapHi   = pMapping->dmaOffset + pMapping->size;
-            NvU64 unmapLo = pParams->dmaOffset & ~(pageSize - 1);
-            NvU64 unmapHi = (pParams->dmaOffset + pParams->size + pageSize - 1) & ~(pageSize - 1);
-
-            if (unmapLo < mapLo)
-            {
-                unmapLo = mapLo;
-            }
-            if (unmapHi > mapHi)
-            {
-                unmapHi = mapHi;
-            }
-            if (unmapHi > unmapLo)
-            {
-                pParams->dmaOffset = unmapLo;
-                pParams->size      = unmapHi - unmapLo;
-            }
-        }
-    }
-#endif
-
     // Keep the context-level map allocated. Otherwise refAddInterMapping() can OOM, resulting in an invalid state
     refRemoveInterMapping(pMapperRef, pMapping, NV_TRUE);
 
@@ -2637,7 +2597,9 @@ serverInterUnmapInternal
 
             if (mappingEnd > unmapDmaOffset)
             {
-                if (pMapping->dmaOffset < unmapDmaOffset || mappingEnd > unmapEnd)
+                NvBool bTruePartial = (pMapping->dmaOffset < unmapDmaOffset || mappingEnd > unmapEnd);
+
+                if (bTruePartial)
                 {
                     //
                     // If the mapping does not lie entirely in the unmapped range,
@@ -2654,6 +2616,25 @@ serverInterUnmapInternal
 
                 pParams->dmaOffset = NV_MAX(pMapping->dmaOffset, unmapDmaOffset);
                 pParams->size = NV_MIN(unmapEnd, mappingEnd) - pParams->dmaOffset;
+
+#if !RS_STANDALONE
+                if (bTruePartial && (pMapperRef->pResource != NULL))
+                {
+                    //
+                    // VirtualMemory mappings invalidate HW PTEs and gpu_vaspace
+                    // at mapping page granularity (rounding start down and end
+                    // up).  Align the clipped partial range before splitting
+                    // RsInterMapping so RsInterMapping, pDmaMappingList, and
+                    // gpu_vaspace remain in sync.
+                    //
+                    virtmemAlignPartialUnmapRange(pMapperRef->pResource,
+                                                  (pMapping->pMappableRef != NULL) ? pMapping->pMappableRef->pResource : NULL,
+                                                  pMapping->dmaOffset,
+                                                  pMapping->size,
+                                                  &pParams->dmaOffset,
+                                                  &pParams->size);
+                }
+#endif
             }
             else
             {
