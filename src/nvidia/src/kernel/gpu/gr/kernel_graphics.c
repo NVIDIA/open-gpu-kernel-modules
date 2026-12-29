@@ -743,7 +743,8 @@ kgraphicsInitializeDeferredStaticData_IMPL
     pParams = portMemAllocNonPaged(sizeof(*pParams));
     if (pParams == NULL)
     {
-        return NV_ERR_NO_MEMORY;
+        status = NV_ERR_NO_MEMORY;
+        goto cleanup;
     }
     portMemSet(pParams, 0, sizeof(*pParams));
     NV_CHECK_OK_OR_GOTO(
