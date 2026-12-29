@@ -2557,8 +2557,13 @@ cleanup:
 
     if (bAcquireLock)
     {
-        NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status,
-            rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_GR));
+        NV_STATUS lockStatus = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_GR);
+
+        // Free must use the interface matching the locks actually held.
+        // The channel allocation may already have set status to an error.
+        NV_ASSERT_OK_OR_CAPTURE_FIRST_ERROR(status, lockStatus);
+        if (lockStatus == NV_OK)
+            pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
     }
 
     if (pVaParams != NULL)
