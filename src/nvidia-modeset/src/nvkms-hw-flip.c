@@ -329,7 +329,8 @@ static NvBool ApplyBaseFlipOverrides(
     const NvU32 sd,
     const NvU32 head,
     NVFlipChannelEvoHwState *pNew,
-    NvBool allowVrr)
+    NvBool allowVrr,
+    NvBool preserveSync)
 {
     const NVDispEvoRec *pDispEvo = pDevEvo->gpus[sd].pDispEvo;
     const NVFlipChannelEvoHwState *pOld =
@@ -351,7 +352,7 @@ static NvBool ApplyBaseFlipOverrides(
             return FALSE;
         }
         nvApplyVrrBaseFlipOverrides(pDevEvo->gpus[sd].pDispEvo, head,
-                                    pOld, pNew);
+                                    pOld, pNew, preserveSync);
     }
 
     if (!nvHeadIsActive(pDispEvo, head)) {
@@ -1227,7 +1228,7 @@ static NvBool UpdateMainLayerFlipEvoHwState(
 
     if (!ApplyBaseFlipOverrides(pDevEvo,
                                 sd, head, &pFlipState->layer[NVKMS_MAIN_LAYER],
-                                allowVrr)) {
+                                allowVrr, pFlipState->indexPreserveSync)) {
         return FALSE;
     }
 

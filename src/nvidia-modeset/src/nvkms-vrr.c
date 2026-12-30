@@ -22,6 +22,7 @@
  */
 
 #include "nvkms-dma.h"
+#include "nvkms-index.h"
 #include "nvkms-evo.h"
 #include "nvkms-hdmi.h"
 #include "nvkms-rm.h"
@@ -821,7 +822,8 @@ void nvSetVrrActive(NVDispEvoRec *pDispEvo,
  */
 void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
                                  const NVFlipChannelEvoHwState *pOld,
-                                 NVFlipChannelEvoHwState *pNew)
+                                 NVFlipChannelEvoHwState *pNew,
+                                 NvBool preserveSync)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     const NVDispHeadStateEvoRec *pHeadState = NULL;
@@ -844,7 +846,11 @@ void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
     // based on the vrrTearing flag above.
     if (pHeadState != NULL &&
             (pHeadState->timings.vrr.type == NVKMS_VRR_TYPE_NONE)) {
-        pNew->tearing = TRUE;
+        /* Leave the client's saved intent and the later NVIDIA corrections
+         * intact. Suppress forced tearing only on a stable mono transition. */
+        if (!preserveSync || !nvixResolved(pOld, pNew)) {
+            pNew->tearing = TRUE;
+        }
         pNew->minPresentInterval = 0;
     }
 

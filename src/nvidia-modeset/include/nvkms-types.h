@@ -721,6 +721,8 @@ typedef struct {
     NvU32 olutFpNormScale;
 
     NvBool skipLayerPendingFlips[NVKMS_MAX_LAYERS_PER_HEAD];
+    /* Private proposal only. Cleared by nvClearFlipEvoHwState, including modesets. */
+    NvBool indexPreserveSync;
 
     NvBool postcompColorPassthrough;
 
@@ -2347,6 +2349,7 @@ typedef struct _NVDpyEvoRec {
     /* whether the connected dpy advertises ALLM support in EDID */
     NvBool      allmCapable              : 1;
     NvBool      isVrHmd                  : 1;
+    NvBool      ixNativeEdid             : 1; /* Revalidated at display query. */
 
     /* 
      * whether the dpy was hotplugged since the last

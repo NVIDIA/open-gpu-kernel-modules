@@ -27,6 +27,7 @@
 
 #include "nvkms-types.h"
 #include "nvkms-utils.h"
+#include "nvkms-index.h"
 #include "nvkms-console-restore.h"
 #include "nvkms-dpy.h"
 #include "nvkms-dma.h"
@@ -152,6 +153,7 @@ struct NvKmsPerOpenDisp {
 
 struct NvKmsPerOpenDev {
     NVDevEvoPtr                  pDevEvo;
+    NvBool                       ixUser;
     NvKmsDeviceHandle            nvKmsApiHandle;
     NVEvoApiHandlesRec           dispHandles;
     NVEvoApiHandlesRec           connectorHandles;
@@ -170,6 +172,11 @@ struct NvKmsPerOpenDev {
     NVEvoApiHandlesRec           vblankSemControlHandles;
     NVEvoApiHandlesRec           vblankIntrCallbackHandles[NVKMS_MAX_HEADS_PER_DISP];
 };
+
+NvBool nvixUser(const struct NvKmsPerOpenDev *openDev)
+{
+    return openDev && openDev->ixUser;
+}
 
 struct NvKmsPerOpenEventListEntry {
     NVListRec                    eventListEntry;
@@ -1118,6 +1125,7 @@ struct NvKmsPerOpenDev *nvAllocPerOpenDev(struct NvKmsPerOpen *pOpen,
     }
 
     pOpenDev->pDevEvo = pDevEvo;
+    pOpenDev->ixUser = (pOpen->clientType == NVKMS_CLIENT_USER_SPACE);
 
     if (!nvEvoInitApiHandles(&pOpenDev->dispHandles,
                              ARRAY_LEN(pOpenDev->disp))) {
@@ -6822,6 +6830,15 @@ void nvKmsSuspend(NvU32 gpuId)
         NVDevEvoPtr pDevEvo;
 
         FOR_ALL_EVO_DEVS(pDevEvo) {
+            NVDispEvoPtr disp;
+            NvU32 sd;
+
+            /* Require a new successful display query after suspend. */
+            FOR_ALL_EVO_DISPLAYS(disp, sd, pDevEvo) {
+                NVDpyEvoPtr d;
+                FOR_ALL_EVO_DPYS(d, disp->validDisplays, disp)
+                    d->ixNativeEdid = FALSE;
+            }
             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Suspending");
 
             /*

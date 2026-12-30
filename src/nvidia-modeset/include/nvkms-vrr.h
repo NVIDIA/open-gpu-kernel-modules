@@ -54,7 +54,8 @@ void nvSetVrrActive(NVDispEvoRec *pDispEvo,
                     const NvU32 vrrActiveApiHeadMask);
 void nvApplyVrrBaseFlipOverrides(const NVDispEvoRec *pDispEvo, NvU32 head,
                                  const NVFlipChannelEvoHwState *pOld,
-                                 NVFlipChannelEvoHwState *pNew);
+                                 NVFlipChannelEvoHwState *pNew,
+                                 NvBool preserveSync);
 void nvTriggerVrrUnstallMoveCursor(NVDispEvoPtr pDispEvo);
 void nvTriggerVrrUnstallSetCursorImage(NVDispEvoPtr pDispEvo,
                                        NvBool elvReleased);

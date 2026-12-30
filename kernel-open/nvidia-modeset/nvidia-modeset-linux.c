@@ -127,6 +127,12 @@ MODULE_PARM_DESC(conceal_vrr_caps,
 static bool conceal_vrr_caps = false;
 module_param_named(conceal_vrr_caps, conceal_vrr_caps, bool, 0444);
 
+/* Immutable after module load, including during validation and suspend. */
+static bool index_preserve_sync;
+module_param_named(index_preserve_sync, index_preserve_sync, bool, 0444);
+MODULE_PARM_DESC(index_preserve_sync,
+                 "Preserve eligible Valve Index non-tearing flips at interval zero (default off)");
+
 MODULE_PARM_DESC(enhanced_pcon_support,
                  "Enable enhanced display protocol converter features (e.g. VRR over active DP-HDMI converters)");
 static bool enhanced_pcon_support = false;
@@ -221,6 +227,11 @@ enum NvKmsFrlRateForce nvkms_force_frl_rate(void)
     }
 
     return NVKMS_FRL_RATE_FORCE_NONE;
+}
+
+NvBool nvkms_index_preserve_sync(void)
+{
+    return index_preserve_sync;
 }
 
 NvBool nvkms_conceal_vrr_caps(void)

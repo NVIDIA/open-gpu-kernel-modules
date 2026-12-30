@@ -191,6 +191,7 @@ nvHandleHotplugEventDeferredWork(void *dataPtr, NvU32 dataU32)
     // re-query it to make sure.
     changed = nvAddDpyIdListToDpyIdList(hotplugged, unplugged);
     FOR_ALL_EVO_DPYS(pDpyEvo, changed, pDispEvo) {
+        pDpyEvo->ixNativeEdid = FALSE;
         nvRmGetConnectorORInfo(pDpyEvo->pConnectorEvo, TRUE);
     }
 
