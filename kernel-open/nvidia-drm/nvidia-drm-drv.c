@@ -1124,12 +1124,15 @@ static void nv_drm_dev_unload(struct drm_device *dev)
      * can see enable_event_handling=true and call schedule_delayed_work() after
      * the cancel calls below return.  None of the workers takes nv_dev->lock,
      * so cancel_delayed_work_sync() cannot deadlock here.
+     *
+     * Cancel dynamic_display_event_work before hotplug_event_work: the
+     * dynamic display worker can queue hotplug_event_work itself.
      */
 
     atomic_set(&nv_dev->enable_event_handling, false);
+    cancel_delayed_work_sync(&nv_dev->dynamic_display_event_work);
     cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
     cancel_delayed_work_sync(&nv_dev->content_protection_event_work);
-    cancel_delayed_work_sync(&nv_dev->dynamic_display_event_work);
 
     /*
      * Free the dynamic display events that were queued but not processed
