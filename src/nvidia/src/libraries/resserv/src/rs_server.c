@@ -33,6 +33,7 @@
 #if !RS_STANDALONE
 #include "os/os.h"
 #include "rmapi/resource.h"
+#include "rmapi/rmapi_specific.h"
 #endif
 
 // Describes types of clients to find when getting client entries
@@ -2596,7 +2597,9 @@ serverInterUnmapInternal
 
             if (mappingEnd > unmapDmaOffset)
             {
-                if (pMapping->dmaOffset < unmapDmaOffset || mappingEnd > unmapEnd)
+                NvBool bTruePartial = (pMapping->dmaOffset < unmapDmaOffset || mappingEnd > unmapEnd);
+
+                if (bTruePartial)
                 {
                     //
                     // If the mapping does not lie entirely in the unmapped range,
@@ -2613,6 +2616,32 @@ serverInterUnmapInternal
 
                 pParams->dmaOffset = NV_MAX(pMapping->dmaOffset, unmapDmaOffset);
                 pParams->size = NV_MIN(unmapEnd, mappingEnd) - pParams->dmaOffset;
+
+#if !RS_STANDALONE
+                if (bTruePartial && (pMapperRef->pResource != NULL))
+                {
+                    //
+                    // VirtualMemory mappings invalidate HW PTEs and gpu_vaspace
+                    // at mapping page granularity (rounding start down and end
+                    // up).  Align the clipped partial range before splitting
+                    // RsInterMapping so RsInterMapping, pDmaMappingList, and
+                    // gpu_vaspace remain in sync.
+                    //
+                    status = virtmemAlignPartialUnmapRange(pMapperRef->pResource,
+                                                           (pMapping->pMappableRef != NULL) ? pMapping->pMappableRef->pResource : NULL,
+                                                           pMapping->dmaOffset,
+                                                           pMapping->size,
+                                                           &pParams->dmaOffset,
+                                                           &pParams->size);
+                    if (status != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                                  "Failed partial unmap alignment for [0x%llx, 0x%llx): 0x%x\n",
+                                  pParams->dmaOffset, pParams->dmaOffset + pParams->size, status);
+                        goto done;
+                    }
+                }
+#endif
             }
             else
             {

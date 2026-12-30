@@ -60,4 +60,26 @@ NvBool rmapiRmControlCanBeRaisedIrql(NvU32 cmd);
  */
 NvBool rmapiRmControlCanBeBypassLock(NvU32 cmd);
 
+/**
+ * Snap a partial VirtualMemory unmap range outward to the mapping's effective
+ * page size (clamped to [mapLo, mapLo + mapSize)).
+ *
+ * @param[in]    pMapperResource   Mapper resource (expected to be VirtualMemory)
+ * @param[in]    pMappableResource Mappable resource being unmapped (optional)
+ * @param[in]    mapLo             Start VA of the existing mapping
+ * @param[in]    mapSize           Size of the existing mapping
+ * @param[inout] pDmaOffset        Start VA of the partial unmap range
+ * @param[inout] pUnmapSize        Size of the partial unmap range
+ *
+ * @return NV_OK if the range is aligned, already aligned, or alignment does
+ *         not apply; NV_ERR_INVALID_STATE if the VirtualMemory mapping exists
+ *         but its DMA mapping record is missing or does not match mapLo/mapSize.
+ */
+NV_STATUS virtmemAlignPartialUnmapRange(RsResource *pMapperResource,
+                                        RsResource *pMappableResource,
+                                        NvU64 mapLo,
+                                        NvU64 mapSize,
+                                        NvU64 *pDmaOffset,
+                                        NvU64 *pUnmapSize);
+
 #endif // _RMAPI_SPECIFIC_H

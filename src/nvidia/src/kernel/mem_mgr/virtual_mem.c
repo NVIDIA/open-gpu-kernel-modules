@@ -38,11 +38,13 @@
 #include "gpu/bus/p2p_api.h"
 #include "mem_mgr/gpu_vaspace.h"
 #include "kernel/rmapi/mapping_list.h"
+#include "rmapi/rmapi_specific.h"
 
 #include "class/cl0070.h" // NV01_MEMORY_VIRTUAL
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
 
 static void _virtmemFreeKernelMapping(OBJGPU *, CLI_DMA_MAPPING_INFO *);
+static NvBool _virtmemAlignPartialUnmap(VirtualMemory *, RsResource *, CLI_DMA_MAPPING_INFO *, NvU64, NvU64, NvU64 *, NvU64 *);
 
 /*!
  * _virtmemQueryVirtAllocParams
@@ -1541,6 +1543,7 @@ virtmemUnmapFrom_IMPL
     OBJVASPACE *pVas              = NULL;
     NV_STATUS   status            = NV_OK;
     NvBool      bIsIndirectPeer   = NV_FALSE;
+    RsResource *pMappableResource = NULL;
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoLeft = NULL;
     NvBool                bDmaMappingInfoLeftRegistered = NV_FALSE;
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoRight = NULL;
@@ -1563,6 +1566,7 @@ virtmemUnmapFrom_IMPL
         if (status != NV_OK)
             return status;
 
+        pMappableResource = pSrcMemoryRef->pResource;
         pMemorySrc = dynamicCast(pSrcMemoryRef->pResource, Memory);
         if (pMemorySrc != NULL)
         {
@@ -1583,9 +1587,69 @@ virtmemUnmapFrom_IMPL
 
     // Get DMA mapping info.
     pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, dmaOffset);
-    NV_ASSERT_OR_RETURN(pDmaMappingInfo != NULL, NV_ERR_INVALID_OBJECT_HANDLE);
+    if (pDmaMappingInfo == NULL)
+    {
+        //
+        // Nothing is registered for this range any more.
+        //
+        // This happens when an earlier partial unmap already released the
+        // pages containing the request (the VA space splits at mapping page
+        // boundaries while the resource server tracks byte ranges), or when
+        // inter-mapping registration failed after the client mapping had
+        // been torn down.  Treat the unmap as a no-op so that cleanup paths
+        // (notably the automatic unmapping of back references in
+        // rs_client.c) can retire their own bookkeeping instead of failing
+        // and leaving stale inter-mapping nodes behind, which later surface
+        // as "Duplicate inter mapping" / "0 == (pMapNode->gpuMask & gpuMask)"
+        // failures on unrelated mappings.
+        //
+        NV_PRINTF(LEVEL_ERROR,
+                  "Unmap of unregistered DMA mapping range [0x%llX, 0x%llX); ignoring.\n",
+                  dmaOffset, dmaOffset + pParams->size);
+        return NV_OK;
+    }
     NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || pParams->size != pDmaMappingInfo->pMemDesc->Size;
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
+
+    //
+    // A partial unmap has to be split at the same granularity at which
+    // dmaFreeMapping() and gpu_vaspace update the mapping:
+    //
+    //  1. the page tables, updated by dmaAllocMapping()/dmaFreeMapping() using
+    //     pDmaMappingInfo->mapPageSize (it aligns the start down and the end
+    //     up),
+    //  2. the VA space block bookkeeping in gpu_vaspace.c, which splits the
+    //     registered range at those page aligned boundaries, and
+    //  3. pVirtualMemory->pDmaMappingList, which is split below at the exact
+    //     byte range the client asked for.
+    //
+    // If a client unmaps a sub-range that does not cover whole mapping pages,
+    // (2) releases the pages containing the request while (3) keeps
+    // descriptors that still cover part of them.  The next unmap of such a
+    // descriptor searches for a registration the VA space no longer has
+    // (gpu_vaspace.c "_gvaspaceMappingRemove(): NV_OK == status") and the
+    // error path then tears down the whole VA space block, which is what
+    // makes a single bad unmap turn into "already mapped"/"mapping not
+    // found" failures for unrelated mappings.
+    //
+    // Aligning the split boundaries makes (1), (2) and (3) agree again.  The
+    // invalidated page range is unchanged: dmaFreeMapping() already rounds
+    // outwards to the mapping page size, so only the client side DMA mapping
+    // list becomes page aligned.
+    //
+    NvU64 unmapSize = pParams->size;
+    if (bPartialUnmap && !bIsIndirectPeer &&
+        _virtmemAlignPartialUnmap(pVirtualMemory,
+                                  pMappableResource,
+                                  pDmaMappingInfo,
+                                  pDmaMappingInfo->DmaOffset,
+                                  pDmaMappingInfo->pMemDesc->Size,
+                                  &dmaOffset,
+                                  &unmapSize))
+    {
+        bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset ||
+                        unmapSize != pDmaMappingInfo->pMemDesc->Size;
+    }
 
     if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
     {
@@ -1626,6 +1690,8 @@ virtmemUnmapFrom_IMPL
         pDmaMappingInfoLeft->bP2P               = pDmaMappingInfo->bP2P;
         pDmaMappingInfoLeft->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoLeft->mapPageSize        = pDmaMappingInfo->mapPageSize;
+        pDmaMappingInfoLeft->aperture                 = pDmaMappingInfo->aperture;
+        pDmaMappingInfoLeft->bNeedL2InvalidateAtUnmap = pDmaMappingInfo->bNeedL2InvalidateAtUnmap;
 
         NV_ASSERT_OK_OR_GOTO(status,
             memdescCreateSubMem(&pDmaMappingInfoLeft->pMemDesc, pDmaMappingInfo->pMemDesc, pGpu,
@@ -1634,16 +1700,18 @@ virtmemUnmapFrom_IMPL
             failed);
     }
 
-    if (dmaOffset + pParams->size < pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size)
+    if (dmaOffset + unmapSize < pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size)
     {
         NV_ASSERT_OK_OR_GOTO(status,
             intermapCreateDmaMapping(pClient, pVirtualMemory, &pDmaMappingInfoRight, pDmaMappingInfo->Flags, pDmaMappingInfo->Flags2),
             failed);
 
-        pDmaMappingInfoRight->DmaOffset          = dmaOffset + pParams->size;
+        pDmaMappingInfoRight->DmaOffset          = dmaOffset + unmapSize;
         pDmaMappingInfoRight->bP2P               = pDmaMappingInfo->bP2P;
         pDmaMappingInfoRight->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoRight->mapPageSize        = pDmaMappingInfo->mapPageSize;
+        pDmaMappingInfoRight->aperture                 = pDmaMappingInfo->aperture;
+        pDmaMappingInfoRight->bNeedL2InvalidateAtUnmap = pDmaMappingInfo->bNeedL2InvalidateAtUnmap;
 
         NV_ASSERT_OK_OR_GOTO(status,
             memdescCreateSubMem(&pDmaMappingInfoRight->pMemDesc, pDmaMappingInfo->pMemDesc, pGpu,
@@ -1663,11 +1731,13 @@ virtmemUnmapFrom_IMPL
         pDmaMappingInfoUnmap->bP2P               = pDmaMappingInfo->bP2P;
         pDmaMappingInfoUnmap->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoUnmap->mapPageSize        = pDmaMappingInfo->mapPageSize;
+        pDmaMappingInfoUnmap->aperture                 = pDmaMappingInfo->aperture;
+        pDmaMappingInfoUnmap->bNeedL2InvalidateAtUnmap = pDmaMappingInfo->bNeedL2InvalidateAtUnmap;
 
         NV_ASSERT_OK_OR_GOTO(status,
             memdescCreateSubMem(&pDmaMappingInfoUnmap->pMemDesc, pDmaMappingInfo->pMemDesc, pGpu,
                                 pDmaMappingInfoUnmap->DmaOffset - pDmaMappingInfo->DmaOffset,
-                                pParams->size),
+                                unmapSize),
             failed);
     }
 
@@ -1777,6 +1847,225 @@ failed:
     }
 
     return status;
+}
+
+static NvBool
+_virtmemUsesHostManagedVas
+(
+    VirtualMemory *pVirtualMemory
+)
+{
+    Memory *pVmMemory = staticCast(pVirtualMemory, Memory);
+
+    return pVmMemory->bRpcAlloc &&
+           ((pVmMemory->pGpu == NULL) ||
+            !gpuIsSplitVasManagementServerClientRmEnabled(pVmMemory->pGpu));
+}
+
+static NvBool
+_virtmemMappingForbidsPartialUnmap
+(
+    VirtualMemory        *pVirtualMemory,
+    RsResource           *pMappableResource,
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo
+)
+{
+    OBJGPU            *pVmGpu;
+    MEMORY_DESCRIPTOR *pRootMemDesc;
+
+    if ((pDmaMappingInfo == NULL) || (pDmaMappingInfo->pMemDesc == NULL))
+        return NV_TRUE;
+
+    if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
+        return NV_TRUE;
+
+    if (RMCFG_CLASS_NV50_P2P && pDmaMappingInfo->bP2P)
+        return NV_TRUE;
+
+    pVmGpu = staticCast(pVirtualMemory, Memory)->pGpu;
+    if (pVmGpu != NULL)
+    {
+        if (pMappableResource != NULL)
+        {
+            Memory *pMemorySrc = dynamicCast(pMappableResource, Memory);
+            if ((pMemorySrc != NULL) && (pMemorySrc->pGpu != NULL) &&
+                gpumgrCheckIndirectPeer(pMemorySrc->pGpu, pVmGpu))
+            {
+                return NV_TRUE;
+            }
+        }
+
+        pRootMemDesc = memdescGetRootMemDesc(pDmaMappingInfo->pMemDesc, NULL);
+        if ((pRootMemDesc != NULL) && (pRootMemDesc->pGpu != NULL) &&
+            (pRootMemDesc->pGpu != pVmGpu) &&
+            (gpumgrCheckIndirectPeer(pRootMemDesc->pGpu, pVmGpu) ||
+             gpumgrCheckIndirectPeer(pVmGpu, pRootMemDesc->pGpu)))
+        {
+            return NV_TRUE;
+        }
+    }
+
+    return NV_FALSE;
+}
+
+static NvBool
+_virtmemAlignPartialUnmap
+(
+    VirtualMemory        *pVirtualMemory,
+    RsResource           *pMappableResource,
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo,
+    NvU64                 mapLo,
+    NvU64                 mapSize,
+    NvU64                *pDmaOffset,
+    NvU64                *pUnmapSize
+)
+{
+    OBJGPU *pMemGpu;
+    NvU64   mapHi = 0ULL;
+    NvU64   reqLo;
+    NvU64   reqHi = 0ULL;
+    NvU64   mapPageSize;
+    NvU64   descPageSize;
+    NvU64   effPageSize;
+    NvU64   mask;
+    NvU64   alignedLo;
+    NvU64   alignedHi;
+
+    if ((pVirtualMemory == NULL) || !pVirtualMemory->bReserveVaOnAlloc ||
+        _virtmemUsesHostManagedVas(pVirtualMemory) ||
+        (pDmaMappingInfo == NULL) || (pDmaMappingInfo->pMemDesc == NULL) ||
+        (pDmaOffset == NULL) || (pUnmapSize == NULL))
+    {
+        return NV_FALSE;
+    }
+
+    reqLo = *pDmaOffset;
+    if ((*pUnmapSize == 0ULL) ||
+        !portSafeAddU64(mapLo, mapSize, &mapHi) ||
+        !portSafeAddU64(reqLo, *pUnmapSize, &reqHi))
+    {
+        return NV_FALSE;
+    }
+
+    // Require strict containment inside [mapLo, mapHi) and a true partial unmap.
+    if ((reqLo < mapLo) || (reqHi > mapHi) || ((reqLo == mapLo) && (reqHi == mapHi)))
+        return NV_FALSE;
+
+    //
+    // Mirror intermapRegisterDmaMapping()'s effective alignment and
+    // dmaFreeMapping_GM107()'s mapPageSize rounding so split remainders stay
+    // aligned for both pDmaMappingList and gpu_vaspace.
+    //
+    descPageSize = 0ULL;
+    pMemGpu = pDmaMappingInfo->pMemDesc->pGpu;
+    if (pMemGpu != NULL)
+    {
+        if (IS_VIRTUAL_WITH_SRIOV(pMemGpu) &&
+            RMCFG_FEATURE_PLATFORM_MODS &&
+            FLD_TEST_DRF(OS46, _FLAGS, _PAGE_SIZE, _4KB, pDmaMappingInfo->Flags))
+        {
+            descPageSize = RM_PAGE_SIZE;
+        }
+        else
+        {
+            descPageSize = memdescGetPageSize(pDmaMappingInfo->pMemDesc,
+                                              pDmaMappingInfo->addressTranslation);
+        }
+    }
+
+    mapPageSize = pDmaMappingInfo->mapPageSize;
+    effPageSize = NV_MAX(descPageSize, mapPageSize);
+    if ((effPageSize <= 1ULL) || !ONEBITSET(effPageSize))
+        return NV_FALSE;
+
+    mask      = effPageSize - 1ULL;
+    alignedLo = NV_MAX(NV_ALIGN_DOWN64(reqLo, effPageSize), mapLo);
+    alignedHi = (reqHi > (NV_U64_MAX - mask)) ? mapHi : NV_ALIGN_UP64(reqHi, effPageSize);
+    alignedHi = NV_MIN(alignedHi, mapHi);
+
+    if ((alignedLo == reqLo) && (alignedHi == reqHi))
+        return NV_FALSE;
+
+    //
+    // Do not snap mappings for which virtmemUnmapFrom_IMPL() forbids partial
+    // unmaps (kernel mappings, BAR1 P2P, indirect peer): leave the original
+    // partial request intact so virtmemUnmapFrom_IMPL() rejects it properly.
+    //
+    if (_virtmemMappingForbidsPartialUnmap(pVirtualMemory, pMappableResource, pDmaMappingInfo))
+        return NV_FALSE;
+
+    NV_PRINTF(LEVEL_INFO,
+              "Aligned partial VirtualMemory unmap [0x%llx, 0x%llx) -> [0x%llx, 0x%llx) (pageSize=0x%llx)\n",
+              reqLo, reqHi, alignedLo, alignedHi, effPageSize);
+
+    *pDmaOffset = alignedLo;
+    *pUnmapSize = alignedHi - alignedLo;
+    return NV_TRUE;
+}
+
+/*!
+ * @brief Snap a partial VirtualMemory unmap range outward to the mapping's
+ *        effective page size (clamped to [mapLo, mapLo + mapSize)).
+ */
+NV_STATUS
+virtmemAlignPartialUnmapRange
+(
+    RsResource *pMapperResource,
+    RsResource *pMappableResource,
+    NvU64       mapLo,
+    NvU64       mapSize,
+    NvU64      *pDmaOffset,
+    NvU64      *pUnmapSize
+)
+{
+    VirtualMemory        *pVirtualMemory;
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo;
+    NvU64                 mapHi = 0ULL;
+    NvU64                 reqLo;
+    NvU64                 reqHi = 0ULL;
+
+    if ((pMapperResource == NULL) || (pDmaOffset == NULL) ||
+        (pUnmapSize == NULL) || (*pUnmapSize == 0ULL))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    reqLo = *pDmaOffset;
+    if (!portSafeAddU64(mapLo, mapSize, &mapHi) ||
+        !portSafeAddU64(reqLo, *pUnmapSize, &reqHi) ||
+        (reqLo < mapLo) || (reqHi > mapHi) ||
+        ((reqLo == mapLo) && (reqHi == mapHi)))
+    {
+        return NV_OK;
+    }
+
+    pVirtualMemory = dynamicCast(pMapperResource, VirtualMemory);
+    if ((pVirtualMemory == NULL) || !pVirtualMemory->bReserveVaOnAlloc ||
+        _virtmemUsesHostManagedVas(pVirtualMemory))
+    {
+        return NV_OK;
+    }
+
+    pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, reqLo);
+    if ((pDmaMappingInfo == NULL) || (pDmaMappingInfo->pMemDesc == NULL) ||
+        (pDmaMappingInfo->DmaOffset != mapLo) ||
+        (pDmaMappingInfo->pMemDesc->Size != mapSize))
+    {
+        //
+        // RsInterMapping and pDmaMappingList are created from the same map
+        // parameters and split only by the server-side unmap path.  A missing
+        // or mismatched DMA mapping record means the two tables are already
+        // out of sync; do not let the server split at a different granularity.
+        //
+        NV_PRINTF(LEVEL_ERROR,
+                  "VirtualMemory DMA mapping mismatch for partial unmap: map [0x%llx, 0x%llx), request [0x%llx, 0x%llx)\n",
+                  mapLo, mapHi, reqLo, reqHi);
+        return NV_ERR_INVALID_STATE;
+    }
+
+    (void)_virtmemAlignPartialUnmap(pVirtualMemory, pMappableResource, pDmaMappingInfo,
+                                    mapLo, mapSize, pDmaOffset, pUnmapSize);
+    return NV_OK;
 }
 
 /*!
