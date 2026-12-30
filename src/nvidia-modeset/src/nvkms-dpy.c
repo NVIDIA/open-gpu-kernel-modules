@@ -27,6 +27,7 @@
 
 #include "nvkms-api-types.h"
 #include "nvkms-evo.h"
+#include "nvkms-index.h"
 #include "nvkms-dpy.h"
 #include "nvkms-dpy-override.h"
 #include "nvkms-hdmi.h"
@@ -116,6 +117,7 @@ static void DpyDisconnectEvo(NVDpyEvoPtr pDpyEvo, const NvBool bSendHdmiCapsToRm
 {
     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
 
+    pDpyEvo->ixNativeEdid = FALSE;
     pDispEvo->connectedDisplays =
         nvDpyIdListMinusDpyId(pDispEvo->connectedDisplays, pDpyEvo->id);
 
@@ -135,6 +137,7 @@ static NvBool DpyConnectEvo(
 {
     NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
 
+    pDpyEvo->ixNativeEdid = FALSE;
     pDispEvo->connectedDisplays =
         nvAddDpyIdToDpyIdList(pDpyEvo->id, pDispEvo->connectedDisplays);
 
@@ -790,6 +793,11 @@ static void ReadAndApplyEdidEvo(
 
     pDpyEvo->hdmi.reassessFrlLinkCaps = FALSE;
     pDpyEvo->hotplugged = FALSE;
+    pDpyEvo->ixNativeEdid = nvkms_index_preserve_sync() &&
+        readSuccess && pRequest &&
+        !pRequest->forceConnected && !pRequest->forceDisconnected &&
+        !pRequest->ignoreMetadata && !pRequest->ignoreEdidChecksum &&
+        !pRequest->overrideMetadata && nvixValidEdid(pDpyEvo);
 
     nvFree(pParsedEdid);
 }

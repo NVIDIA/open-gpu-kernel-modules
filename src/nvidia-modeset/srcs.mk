@@ -195,6 +195,7 @@ SRCS += src/nvkms-evo1.c
 SRCS += src/nvkms-evo3.c
 SRCS += src/nvkms-evo4.c
 SRCS += src/nvkms-flip.c
+SRCS += src/nvkms-index.c
 SRCS += src/nvkms-framelock.c
 SRCS += src/nvkms-hal.c
 SRCS += src/nvkms-hdmi.c

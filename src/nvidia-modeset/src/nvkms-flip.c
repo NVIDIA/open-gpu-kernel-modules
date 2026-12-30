@@ -22,6 +22,7 @@
  */
 
 #include "nvkms-dma.h"
+#include "nvkms-index.h"
 #include "nvkms-evo.h"
 #include "nvkms-flip.h"
 #include "nvkms-hw-flip.h"
@@ -566,6 +567,8 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
 
     NvU32 allowVrrApiHeadMask = 0;
     NvU32 applyAllowVrrApiHeadMask = 0;
+    const NvBool preserveSync = nvkms_index_preserve_sync() &&
+        pOpenDev && pOpenDev != pDevEvo->pNvKmsOpenDev && nvixUser(pOpenDev);
 
     /*
      * Do not execute NVKMS_IOCTL_FLIP if the display channel yet has not
@@ -617,6 +620,12 @@ NvBool nvFlipEvo(NVDevEvoPtr pDevEvo,
         }
 
         FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+            /* Per-proposal only. Re-evaluate the live route after permission
+             * checks for both validation and commit, including after resume. */
+            pWorkArea->sd[0].head[head].newState.indexPreserveSync =
+                preserveSync && dirtyMainLayer && allowVrr && !skipUpdate &&
+                nvixEligible(pDispEvo, apiHead, head, &pFlipHead[i].flip);
+
             if (!nvAssignNVFlipEvoHwState(pDevEvo,
                                           pOpenDev,
                                           0 /* sd */,
