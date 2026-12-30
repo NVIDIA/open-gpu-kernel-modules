@@ -3884,7 +3884,6 @@ NvU32 nvDpyGetPossibleApiHeadsMask(const NVDpyEvoRec *pDpyEvo)
 
 NvBool nvDpyIsHDRCapable(const NVDpyEvoRec *pDpyEvo)
 {
-    const NVDevEvoRec *pDevEvo = pDpyEvo->pDispEvo->pDevEvo;
     const NVT_EDID_INFO *pInfo = &pDpyEvo->parsedEdid.info;
     const NVT_HDR_STATIC_METADATA *pHdrInfo =
         &pInfo->hdr_static_metadata_info;
@@ -3912,15 +3911,6 @@ NvBool nvDpyIsHDRCapable(const NVDpyEvoRec *pDpyEvo)
     }
 
     if (!pDpyEvo->parsedEdid.valid) {
-        return FALSE;
-    }
-
-    /*
-     * When the HAL does not support generic shared infoframes (e.g. on EVO1),
-     * HDR and HDMI3D both share the VSIF slot. Skip HDR if HDMI 3D is supported.
-     */
-    if (!pDevEvo->caps.supportsGenericSharedInfoFrames &&
-        pInfo->HDMI3DSupported) {
         return FALSE;
     }
 
