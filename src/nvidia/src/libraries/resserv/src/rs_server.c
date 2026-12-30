@@ -2627,12 +2627,19 @@ serverInterUnmapInternal
                     // RsInterMapping so RsInterMapping, pDmaMappingList, and
                     // gpu_vaspace remain in sync.
                     //
-                    virtmemAlignPartialUnmapRange(pMapperRef->pResource,
-                                                  (pMapping->pMappableRef != NULL) ? pMapping->pMappableRef->pResource : NULL,
-                                                  pMapping->dmaOffset,
-                                                  pMapping->size,
-                                                  &pParams->dmaOffset,
-                                                  &pParams->size);
+                    status = virtmemAlignPartialUnmapRange(pMapperRef->pResource,
+                                                           (pMapping->pMappableRef != NULL) ? pMapping->pMappableRef->pResource : NULL,
+                                                           pMapping->dmaOffset,
+                                                           pMapping->size,
+                                                           &pParams->dmaOffset,
+                                                           &pParams->size);
+                    if (status != NV_OK)
+                    {
+                        NV_PRINTF(LEVEL_ERROR,
+                                  "Failed partial unmap alignment for [0x%llx, 0x%llx): 0x%x\n",
+                                  pParams->dmaOffset, pParams->dmaOffset + pParams->size, status);
+                        goto done;
+                    }
                 }
 #endif
             }

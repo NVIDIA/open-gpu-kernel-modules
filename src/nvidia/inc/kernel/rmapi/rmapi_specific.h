@@ -71,13 +71,15 @@ NvBool rmapiRmControlCanBeBypassLock(NvU32 cmd);
  * @param[inout] pDmaOffset        Start VA of the partial unmap range
  * @param[inout] pUnmapSize        Size of the partial unmap range
  *
- * @return NV_TRUE if the range was updated, NV_FALSE otherwise.
+ * @return NV_OK if the range is aligned, already aligned, or alignment does
+ *         not apply; NV_ERR_INVALID_STATE if the VirtualMemory mapping exists
+ *         but its DMA mapping record is missing or does not match mapLo/mapSize.
  */
-NvBool virtmemAlignPartialUnmapRange(RsResource *pMapperResource,
-                                     RsResource *pMappableResource,
-                                     NvU64 mapLo,
-                                     NvU64 mapSize,
-                                     NvU64 *pDmaOffset,
-                                     NvU64 *pUnmapSize);
+NV_STATUS virtmemAlignPartialUnmapRange(RsResource *pMapperResource,
+                                        RsResource *pMappableResource,
+                                        NvU64 mapLo,
+                                        NvU64 mapSize,
+                                        NvU64 *pDmaOffset,
+                                        NvU64 *pUnmapSize);
 
 #endif // _RMAPI_SPECIFIC_H

@@ -2007,7 +2007,7 @@ _virtmemAlignPartialUnmap
  * @brief Snap a partial VirtualMemory unmap range outward to the mapping's
  *        effective page size (clamped to [mapLo, mapLo + mapSize)).
  */
-NvBool
+NV_STATUS
 virtmemAlignPartialUnmapRange
 (
     RsResource *pMapperResource,
@@ -2027,7 +2027,7 @@ virtmemAlignPartialUnmapRange
     if ((pMapperResource == NULL) || (pDmaOffset == NULL) ||
         (pUnmapSize == NULL) || (*pUnmapSize == 0ULL))
     {
-        return NV_FALSE;
+        return NV_ERR_INVALID_ARGUMENT;
     }
 
     reqLo = *pDmaOffset;
@@ -2036,14 +2036,14 @@ virtmemAlignPartialUnmapRange
         (reqLo < mapLo) || (reqHi > mapHi) ||
         ((reqLo == mapLo) && (reqHi == mapHi)))
     {
-        return NV_FALSE;
+        return NV_OK;
     }
 
     pVirtualMemory = dynamicCast(pMapperResource, VirtualMemory);
     if ((pVirtualMemory == NULL) || !pVirtualMemory->bReserveVaOnAlloc ||
         _virtmemUsesHostManagedVas(pVirtualMemory))
     {
-        return NV_FALSE;
+        return NV_OK;
     }
 
     pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, reqLo);
@@ -2051,11 +2051,21 @@ virtmemAlignPartialUnmapRange
         (pDmaMappingInfo->DmaOffset != mapLo) ||
         (pDmaMappingInfo->pMemDesc->Size != mapSize))
     {
-        return NV_FALSE;
+        //
+        // RsInterMapping and pDmaMappingList are created from the same map
+        // parameters and split only by the server-side unmap path.  A missing
+        // or mismatched DMA mapping record means the two tables are already
+        // out of sync; do not let the server split at a different granularity.
+        //
+        NV_PRINTF(LEVEL_ERROR,
+                  "VirtualMemory DMA mapping mismatch for partial unmap: map [0x%llx, 0x%llx), request [0x%llx, 0x%llx)\n",
+                  mapLo, mapHi, reqLo, reqHi);
+        return NV_ERR_INVALID_STATE;
     }
 
-    return _virtmemAlignPartialUnmap(pVirtualMemory, pMappableResource, pDmaMappingInfo,
-                                     mapLo, mapSize, pDmaOffset, pUnmapSize);
+    (void)_virtmemAlignPartialUnmap(pVirtualMemory, pMappableResource, pDmaMappingInfo,
+                                    mapLo, mapSize, pDmaOffset, pUnmapSize);
+    return NV_OK;
 }
 
 /*!
