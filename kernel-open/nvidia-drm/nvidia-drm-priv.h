@@ -113,6 +113,11 @@ enum nv_drm_connector_output_bpc {
     NV_DRM_CONNECTOR_OUTPUT_BPC_12,
 };
 
+struct nv_drm_dynamic_display_event {
+    struct list_head head;
+    NvKmsKapiDisplay hDisplay;
+};
+
 struct nv_drm_device {
     nv_gpu_info_t gpu_info;
     MIGDeviceId gpu_mig_device;
@@ -154,6 +159,61 @@ struct nv_drm_device {
 
     struct delayed_work hotplug_event_work;
     struct delayed_work content_protection_event_work;
+
+    /**
+     * @dynamic_display_event_work:
+     *
+     * Adds the encoders for displays whose dynamic (MST) connection events
+     * were recorded by the NVKMS event thread.  Creating an encoder takes DRM
+     * locks, so it must not run on the event thread.
+     */
+    struct delayed_work dynamic_display_event_work;
+
+    /**
+     * @dynamic_display_lock:
+     *
+     * Protects @dynamic_display_list.  The NVKMS event thread appends the
+     * display handles of the dynamic connection events it receives, and
+     * dynamic_display_event_work drains the list.
+     */
+    spinlock_t dynamic_display_lock;
+    struct list_head dynamic_display_list;
+
+    /**
+     * @cp_lock:
+     *
+     * Protects the content protection fields of every nv_drm_connector
+     * (cp, cp_event_pending, cp_topology and cp_topology_pending).
+     *
+     * The NVKMS event thread records these fields and then queues
+     * content_protection_event_work, which publishes them.  The event thread
+     * must never wait for a DRM lock, because a blocking atomic commit can
+     * hold one while waiting for a flip event that only this thread delivers.
+     *
+     * Lock order: dev->mode_config.connection_mutex before cp_lock.  cp_lock
+     * is never held while waiting for a DRM lock.
+     */
+    struct mutex cp_lock;
+
+    /**
+     * @encoder_lock:
+     *
+     * Serializes encoder lookup in the display event handlers with the
+     * insertion and removal of encoders.  Encoders are normally added at
+     * load, but a dynamic display connection adds one at runtime from
+     * dynamic_display_event_work.
+     *
+     * An encoder is only visible to the event handlers once its
+     * nv_connector is set; both that assignment and the encoder list
+     * insertion happen under this lock.  The lookup helpers never return an
+     * encoder whose nv_connector is still NULL.
+     *
+     * The NVKMS event thread holds this lock while looking up an encoder, so
+     * it must not be held while waiting for any DRM modeset lock.  In
+     * particular, nv_connector is not assigned under mode_config.mutex.
+     */
+    struct mutex encoder_lock;
+
     atomic_t enable_event_handling;
 
     /**
