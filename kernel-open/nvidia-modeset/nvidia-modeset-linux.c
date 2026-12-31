@@ -132,6 +132,11 @@ MODULE_PARM_DESC(enhanced_pcon_support,
 static bool enhanced_pcon_support = false;
 module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
 
+MODULE_PARM_DESC(dp_dongle_direct_read,
+                 "When a passive DP->HDMI adaptor with an HDMI display is reported as DP->DVI, read the adaptor's own registers to find its maximum TMDS clock (1 = enable (default), 0 = disable)");
+static bool dp_dongle_direct_read = true;
+module_param_named(dp_dongle_direct_read, dp_dongle_direct_read, bool, 0444);
+
 /* Fail allocating the RM core channel for NVKMS using the i-th method (see
  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
 MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
@@ -231,6 +236,11 @@ NvBool nvkms_conceal_vrr_caps(void)
 NvBool nvkms_enhanced_pcon_support(void)
 {
     return enhanced_pcon_support;
+}
+
+NvBool nvkms_dp_dongle_direct_read(void)
+{
+    return dp_dongle_direct_read;
 }
 
 NvBool nvkms_output_rounding_fix(void)

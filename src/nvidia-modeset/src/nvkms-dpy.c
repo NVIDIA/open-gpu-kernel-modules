@@ -43,6 +43,7 @@
 #include "nvkms-private.h"
 
 #include "nvos.h"
+#include "class/cl402c.h" // NV40_I2C
 #include "timing/dpsdp.h"
 
 #include "displayport/displayport.h"
@@ -50,6 +51,8 @@
 
 #include <ctrl/ctrl0073/ctrl0073dfp.h> // NV0073_CTRL_DFP_FLAGS_*
 #include <ctrl/ctrl0073/ctrl0073dp.h> // NV0073_CTRL_CMD_DP_GET_LINK_CONFIG_*
+#include <ctrl/ctrl0073/ctrl0073specific.h> // NV0073_CTRL_CMD_SPECIFIC_GET_I2C_PORTID
+#include <ctrl/ctrl402c.h> // NV402C_CTRL_CMD_I2C_TRANSACTION
 
 
 
@@ -57,6 +60,18 @@
 
 #define TMDS_SINGLE_LINK_PCLK_MAX 165000
 #define TMDS_DUAL_LINK_PCLK_MAX 330000
+
+/*
+ * Registers of a DP dual-mode adaptor (VESA DisplayPort Dual-Mode Standard),
+ * read from offset 0.  The address is in the 8-bit form RM expects.
+ */
+#define DP_DUAL_MODE_I2C_ADDRESS       0x80
+#define DP_DUAL_MODE_READ_SIZE         0x20
+#define DP_DUAL_MODE_READ_ATTEMPTS     3
+#define DP_DUAL_MODE_HDMI_ID_LENGTH    0x10
+#define DP_DUAL_MODE_ADAPTOR_ID        0x10
+#define DP_DUAL_MODE_ADAPTOR_ID_TYPE_2 0xA0
+#define DP_DUAL_MODE_MAX_TMDS_CLOCK    0x1D /* in units of 2.5 MHz */
 
 #define EDID_V1_HEADER_LENGTH          0x08
 
@@ -801,6 +816,110 @@ typedef enum {
     NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2,
 } NVEvoPassiveDpDongleType;
 
+static NvBool DpDualModeI2cTransfer(NvU32 hI2c,
+                                    NvU8 portId,
+                                    NvBool write,
+                                    NvU8 *pData,
+                                    NvU32 length)
+{
+    NV402C_CTRL_I2C_TRANSACTION_PARAMS params = { 0 };
+
+    params.portId = portId;
+    params.deviceAddress = DP_DUAL_MODE_I2C_ADDRESS;
+    params.transType = NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BLOCK_RW;
+    params.transData.i2cBlockData.bWrite = write;
+    params.transData.i2cBlockData.messageLength = length;
+    params.transData.i2cBlockData.pMessage = NV_PTR_TO_NvP64(pData);
+
+    return nvRmApiControl(nvEvoGlobal.clientHandle,
+                          hI2c,
+                          NV402C_CTRL_CMD_I2C_TRANSACTION,
+                          &params, sizeof(params)) == NVOS_STATUS_SUCCESS;
+}
+
+/*!
+ * Read the maximum TMDS clock declared by a type 2 DP->HDMI adaptor.
+ *
+ * RM reads the adaptor with a combined transfer (write the offset, repeated
+ * start, read).  Some adaptors do not answer that, and RM then reports them as
+ * DP->DVI.  They do answer when the write and the read are separate transfers.
+ *
+ * The read starts at offset 0 because some adaptors ignore the offset.
+ *
+ * \return  The declared clock in kHz, or 0 if there is no answer from a type 2
+ *          DP->HDMI adaptor or the declared clock is not valid.
+ */
+static NvU32 DpyReadDpDualModeMaxTmdsClockKHz(const NVDpyEvoRec *pDpyEvo)
+{
+    static const NvU8 hdmiId[DP_DUAL_MODE_HDMI_ID_LENGTH] = {
+        'D', 'P', '-', 'H', 'D', 'M', 'I', ' ',
+        'A', 'D', 'A', 'P', 'T', 'O', 'R', 0x04
+    };
+    NV0073_CTRL_SPECIFIC_GET_I2C_PORTID_PARAMS portParams = { 0 };
+    const NVDispEvoRec *pDispEvo = pDpyEvo->pDispEvo;
+    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 hSubDevice =
+        pDevEvo->pSubDevices[pDispEvo->displayOwner]->handle;
+    NvU32 maxTmdsClockKHz = 0;
+    NvU32 hI2c, attempt;
+
+    portParams.subDeviceInstance = pDispEvo->displayOwner;
+    portParams.displayId = nvDpyIdToNvU32(pDpyEvo->pConnectorEvo->displayId);
+
+    if (nvRmApiControl(nvEvoGlobal.clientHandle,
+                       pDevEvo->displayCommonHandle,
+                       NV0073_CTRL_CMD_SPECIFIC_GET_I2C_PORTID,
+                       &portParams, sizeof(portParams)) != NVOS_STATUS_SUCCESS) {
+        return 0;
+    }
+
+    if ((portParams.ddcPortId == NV0073_CTRL_SPECIFIC_I2C_PORT_NONE) ||
+        (portParams.ddcPortId > NV402C_CTRL_NUM_I2C_PORTS)) {
+        return 0;
+    }
+
+    hI2c = nvGenerateUnixRmHandle(&pDevEvo->handleAllocator);
+
+    if (hI2c == 0) {
+        return 0;
+    }
+
+    if (nvRmApiAlloc(nvEvoGlobal.clientHandle, hSubDevice, hI2c,
+                     NV40_I2C, NULL) != NVOS_STATUS_SUCCESS) {
+        nvFreeUnixRmHandle(&pDevEvo->handleAllocator, hI2c);
+        return 0;
+    }
+
+    for (attempt = 0; attempt < DP_DUAL_MODE_READ_ATTEMPTS; attempt++) {
+        /* NV40_I2C port numbers are one less than the ones RM reports. */
+        const NvU8 portId = portParams.ddcPortId - 1;
+        NvU8 regs[DP_DUAL_MODE_READ_SIZE] = { 0 };
+        NvU8 offset = 0;
+        NvU8 clock;
+
+        if (!DpDualModeI2cTransfer(hI2c, portId, TRUE /* write */,
+                                   &offset, sizeof(offset)) ||
+            !DpDualModeI2cTransfer(hI2c, portId, FALSE /* write */,
+                                   regs, sizeof(regs)) ||
+            (nvkms_memcmp(regs, hdmiId, sizeof(hdmiId)) != 0)) {
+            continue;
+        }
+
+        clock = regs[DP_DUAL_MODE_MAX_TMDS_CLOCK];
+
+        if ((regs[DP_DUAL_MODE_ADAPTOR_ID] == DP_DUAL_MODE_ADAPTOR_ID_TYPE_2) &&
+            (clock != 0x00) && (clock != 0xFF)) {
+            maxTmdsClockKHz = clock * 2500;
+        }
+        break;
+    }
+
+    nvRmApiFree(nvEvoGlobal.clientHandle, hSubDevice, hI2c);
+    nvFreeUnixRmHandle(&pDevEvo->handleAllocator, hI2c);
+
+    return maxTmdsClockKHz;
+}
+
 /*!
  * Query RM for the passive Displayport dongle type; this can influence
  * the maximum pixel clock allowed on that display.
@@ -851,6 +970,30 @@ DpyGetPassiveDpDongleType(const NVDpyEvoRec *pDpyEvo,
 
             if (passiveDpDongleMaxPclkKHz) {
                 *passiveDpDongleMaxPclkKHz = TMDS_SINGLE_LINK_PCLK_MAX;
+            }
+
+            /*
+             * RM also reports DP2DVI when it could not read the adaptor.  If
+             * the display is HDMI, ask the adaptor before settling for the
+             * DVI limit.
+             */
+            if (nvkms_dp_dongle_direct_read() && nvDpyIsHdmiEvo(pDpyEvo)) {
+                const NvU32 maxTmdsClockKHz =
+                    DpyReadDpDualModeMaxTmdsClockKHz(pDpyEvo);
+
+                if (maxTmdsClockKHz > TMDS_SINGLE_LINK_PCLK_MAX) {
+                    passiveDpDongleType =
+                        NV_EVO_PASSIVE_DP_DONGLE_DP2HDMI_TYPE_2;
+
+                    if (passiveDpDongleMaxPclkKHz) {
+                        *passiveDpDongleMaxPclkKHz = maxTmdsClockKHz;
+                    }
+
+                    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                        "%s: DP->HDMI adaptor reported as DVI declares a "
+                        "maximum TMDS clock of %u MHz.",
+                        pDpyEvo->name, maxTmdsClockKHz / 1000);
+                }
             }
         } else if (FLD_TEST_DRF(0073_CTRL_DFP,
                                 _GET_DISPLAYPORT_DONGLE_INFO_FLAGS, _TYPE, _DP2HDMI,
