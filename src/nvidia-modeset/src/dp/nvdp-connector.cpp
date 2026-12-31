@@ -823,17 +823,11 @@ static void DPDetachBeginOneHead(NVDPLibConnectorPtr pDpLibConnector,
 static void DPDetachEndOneHead(NVDPLibConnectorPtr pDpLibConnector, const NvU32 head)
 {
     if (!pDpLibConnector->headInFirmware) {
-        const NVConnectorEvoRec *pConnectorEvo =
-                                 pDpLibConnector->pConnectorEvo;
-        const NVDispEvoRec *pDispEvo = pConnectorEvo->pDispEvo;
-        const NVDpyEvoRec *pDpyEvo;
-
-
         /* Empty inactive group */
-        FOR_ALL_EVO_DPYS(pDpyEvo, pDpLibConnector->dpyIdList[head], pDispEvo) {
-            if (pDpyEvo->dp.pDpLibDevice) {
-                pDpLibConnector->pGroup[head]->remove(
-                        pDpyEvo->dp.pDpLibDevice->device);
+        if (pDpLibConnector->pGroup[head]) {
+            while (DisplayPort::Device *dev =
+                       pDpLibConnector->pGroup[head]->enumDevices(0)) {
+                pDpLibConnector->pGroup[head]->remove(dev);
             }
         }
         pDpLibConnector->dpyIdList[head] = nvEmptyDpyIdList();
@@ -981,7 +975,11 @@ void nvDPPause(NVDPLibConnectorPtr pNVDpLibConnector)
 
     /* Before pausing DpLib, destroy group and clear head bitmask */
     for (NvU32 head = 0; head < ARRAY_LEN(pNVDpLibConnector->pGroup); head++) {
-        pNVDpLibConnector->pGroup[head]->destroy();
+        if (pNVDpLibConnector->pGroup[head]) {
+            pNVDpLibConnector->pGroup[head]->destroy();
+            pNVDpLibConnector->pGroup[head] = NULL;
+        }
+        pNVDpLibConnector->dpyIdList[head] = nvEmptyDpyIdList();
     }
     pNVDpLibConnector->headMask = 0x0;
 
@@ -1100,6 +1098,7 @@ NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged)
         if (pNVDpLibConnector->pGroup[head] == NULL) {
             for (NvU32 i = 0; i < head; i++) {
                 pNVDpLibConnector->pGroup[i]->destroy();
+                pNVDpLibConnector->pGroup[i] = NULL;
             }
             goto failed;
         }

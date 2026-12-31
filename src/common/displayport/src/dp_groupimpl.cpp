@@ -154,7 +154,11 @@ void GroupImpl::insert(Device * dev)
         di->activeGroup = this;
     }
 
-    members.insertFront(di);
+    bool alreadyMember = members.contains(di);
+    if (!alreadyMember)
+    {
+        members.insertFront(di);
+    }
 
     NvBool bIs128b132bChannelCoding = false;
 
@@ -163,7 +167,7 @@ void GroupImpl::insert(Device * dev)
 
     // Is HDCP on for this group?
     //  YES? Disable HDCP (ECF)
-    if (this->hdcpEnabled)
+    if (!alreadyMember && this->hdcpEnabled)
     {
         NvU64 ecf = 0x0;
         NvU64 countOnes = 0x0;

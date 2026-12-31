@@ -3460,28 +3460,7 @@ void ConnectorImpl::fireEventsInternal()
             NV_DPTRACE_WARNING(LOST_DEVICE, dev->address.size(), addrBuffer[0], addrBuffer[1],
                                    addrBuffer[2], addrBuffer[3]);
             sink->lostDevice(dev);
-#if defined(DEBUG)
-            // Assert that this device is not contained in any groups.
-            List* groupLists[] = {
-                &activeGroups,
-                &inactiveGroups
-            };
-
-            for (unsigned i = 0; i < sizeof(groupLists) / sizeof(groupLists[0]); i++)
-            {
-                List *groupList = groupLists[i];
-                for (ListElement *e = groupList->begin(); e != groupList->end(); e = e->next)
-                {
-                    GroupImpl *g = (GroupImpl *)e;
-                    DP_ASSERT(!g->contains(dev));
-                }
-            }
-#endif
-            // Remove device from dscEnabledDevices list before deletion to prevent dangling pointer
-            if (dscEnabledDevices.contains(dev))
-            {
-                dscEnabledDevices.remove(dev);
-            }
+            cleanupDeviceBeforeDelete(dev);
             delete dev;
 
             // Now that the device is deleted, update the DP Tunnel BW allocation
@@ -3610,6 +3589,7 @@ void ConnectorImpl::fireEventsInternal()
                     DP_PRINTF(DP_WARNING, "DPCONN> Lost device %p", _device);
                     sink->lostDevice(_device);
                     DP_ASSERT(!_device->activeGroup && "DD didn't remove panel from group");
+                    cleanupDeviceBeforeDelete(_device);
                     delete _device;
                 }
             }
@@ -10430,6 +10410,48 @@ void PendingPowerUpPhyMessage::messageCompleted
     DP_USED(from);
 
     delete this;
+}
+
+void ConnectorImpl::cleanupDeviceBeforeDelete(DeviceImpl * dev)
+{
+    //
+    // Ensure the device is not still referenced by any group (active or
+    // inactive) before deleting it, preventing dangling pointers in
+    // GroupImpl::members if a device was inserted into an unattached group
+    // (where activeGroup remained NULL) and not removed during lostDevice().
+    //
+    List * groupLists[] = {
+        &activeGroups,
+        &inactiveGroups
+    };
+
+    for (unsigned i = 0; i < sizeof(groupLists) / sizeof(groupLists[0]); i++)
+    {
+        List * groupList = groupLists[i];
+        for (ListElement * e = groupList->begin(); e != groupList->end(); e = e->next)
+        {
+            GroupImpl * g = (GroupImpl *)e;
+            while (g->contains(dev))
+            {
+                DP_PRINTF(DP_ERROR,
+                          "DPCONN> Device %p still in group %p before deletion; removing",
+                          dev, g);
+                DP_ASSERT(0 && "DD didn't remove device from group before deletion");
+                g->remove(dev);
+            }
+        }
+    }
+
+    // Remove device from dscEnabledDevices list before deletion to prevent dangling pointer
+    if (dscEnabledDevices.contains(dev))
+    {
+        dscEnabledDevices.remove(dev);
+    }
+
+    if (lastDeviceSetForVbios == dev)
+    {
+        lastDeviceSetForVbios = NULL;
+    }
 }
 
 void ConnectorImpl::ensureMstNodesPoweredUp(Group * target)

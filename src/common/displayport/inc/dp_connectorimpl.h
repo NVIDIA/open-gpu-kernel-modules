@@ -692,6 +692,7 @@ namespace DisplayPort
             unsigned depth) ;
 
         void ensureMstNodesPoweredUp(Group * target);
+        void cleanupDeviceBeforeDelete(DeviceImpl * dev);
         virtual void readRemoteHdcpCaps();
         virtual void notifyAttachEnd(bool modesetCancelled);
         virtual void notifyDetachBegin(Group * target);
