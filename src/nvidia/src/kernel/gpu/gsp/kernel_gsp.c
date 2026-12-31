@@ -4030,7 +4030,10 @@ kgspRecvPoll_IMPL
                     _kgspCheckSlowRpc(pGpu, pRpc);
                 }
                 rpcStatus = NV_OK;
-                pRpc->timeoutCount = 0;
+                if (pConditionFunc == NULL)
+                {
+                    pRpc->timeoutCount = 0;
+                }
                 goto done;
             case NV_OK:
                 // Check timeout and continue outer loop.
