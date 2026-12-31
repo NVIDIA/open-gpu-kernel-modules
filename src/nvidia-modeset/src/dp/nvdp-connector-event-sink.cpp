@@ -439,6 +439,38 @@ void ConnectorEventSink::lostDevice(DisplayPort::Device *device)
         device->getOwningGroup()->remove(device);
     }
 
+    //
+    // device->getOwningGroup() only returns activeGroup, which is NULL if the
+    // device was inserted into a per-head group while headAttached was false
+    // (e.g. if notifyAttachBegin() returned early before notifyAttachEnd()).
+    // Remove the device from any per-head group that still references it before
+    // DPLib deletes it.
+    //
+    if (pConnectorEvo->pDpLibConnector &&
+        pConnectorEvo->pDpLibConnector->isActive) {
+        const NVDPLibConnectorRec *pDpLibConnector =
+            pConnectorEvo->pDpLibConnector;
+        for (NvU32 head = 0; head < ARRAY_LEN(pDpLibConnector->pGroup); head++) {
+            DisplayPort::Group *pGroup = pDpLibConnector->pGroup[head];
+            if (!pGroup) {
+                continue;
+            }
+            bool found;
+            do {
+                found = false;
+                for (DisplayPort::Device *d = pGroup->enumDevices(0);
+                     d != NULL;
+                     d = pGroup->enumDevices(d)) {
+                    if (d == device) {
+                        pGroup->remove(device);
+                        found = true;
+                        break;
+                    }
+                }
+            } while (found);
+        }
+    }
+
     if (pDpLibDevice->isPlugged) {
         pDpLibDevice->isPlugged = FALSE;
         nvSendDpyEventEvo(pDpyEvo, NVKMS_EVENT_TYPE_DPY_CHANGED);
