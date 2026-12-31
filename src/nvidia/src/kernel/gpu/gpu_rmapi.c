@@ -646,6 +646,18 @@ gpuNotifySubDeviceEvent_IMPL
 
     NV_ASSERT_OR_RETURN_VOID(notifyIndex < NV2080_NOTIFIERS_MAXCOUNT);
 
+    //
+    // Draining GSP events during runtime GCOFF entry can make a subscriber
+    // query the current P-state and immediately request a runtime resume.
+    // System suspend can also enter GCOFF, so check the RTD3 thread too.
+    //
+    if ((notifyIndex == NV2080_NOTIFIERS_PSTATE_CHANGE) &&
+        rmapiInRtd3PmPath() &&
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_GCOFF_STATE_ENTERING))
+    {
+        return;
+    }
+
     // search notifiers with events hooked up for this gpu
     for (i = 0; i < pGpu->numSubdeviceBackReferences; i++)
     {
