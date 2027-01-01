@@ -163,6 +163,46 @@ static void nv_acpi_nvpcf_event(acpi_handle handle, u32 event_type, void *data)
  */
 
 /* Do the necessary allocations and install notifier "handler" on the device-node "device" */
+#include <linux/pm_runtime.h>
+#include <linux/dmi.h>
+
+static bool precision_defer;
+module_param(precision_defer, bool, 0444);
+MODULE_PARM_DESC(precision_defer, "Defer sleeping Precision 7760 PEGP D1/D2 events");
+
+struct precision_notify {
+    nv_acpi_t base;
+    struct mutex lock;
+    struct delayed_work replay;
+    u32 pending;
+    bool enabled;
+};
+
+static void precision_replay(struct work_struct *work)
+{
+    struct precision_notify *p = container_of(to_delayed_work(work),
+                                              struct precision_notify, replay);
+    nv_linux_state_t *gpu = p->base.notifier_data;
+    int held;
+
+    mutex_lock(&p->lock);
+    if (p->pending) {
+        held = pm_runtime_get_if_active(gpu->dev);
+        if (!held) {
+            queue_delayed_work(system_freezable_wq, &p->replay, msecs_to_jiffies(250));
+        } else {
+            /* PM disabled: fall back to the ordinary NVIDIA path. */
+            rm_acpi_notify(p->base.sp, NV_STATE_PTR(gpu), p->pending);
+            p->pending = 0;
+            if (held > 0)
+                pm_runtime_put(gpu->dev);
+        }
+    }
+    mutex_unlock(&p->lock);
+}
+
+static void nv_acpi_notify_event(acpi_handle, u32, void *);
+
 static nv_acpi_t* nv_install_notifier(
     struct acpi_handle *handle,
     acpi_notify_handler handler,
@@ -182,16 +222,29 @@ static nv_acpi_t* nv_install_notifier(
         return NULL;
     }
 
-    rmStatus = os_alloc_mem((void **) &pNvAcpiObject, sizeof(nv_acpi_t));
+    rmStatus = os_alloc_mem((void **) &pNvAcpiObject, sizeof(struct precision_notify));
     if (rmStatus != NV_OK)
         goto return_error;
 
-    os_mem_set((void *)pNvAcpiObject, 0, sizeof(nv_acpi_t));
+    os_mem_set((void *)pNvAcpiObject, 0, sizeof(struct precision_notify));
 
     // store a handle reference in our object
     pNvAcpiObject->handle = handle;
     pNvAcpiObject->sp = sp;
     pNvAcpiObject->notifier_data = notifier_data;
+    if (handler == nv_acpi_notify_event && precision_defer &&
+        dmi_match(DMI_PRODUCT_NAME, "Precision 7760")) {
+        nv_linux_state_t *gpu = notifier_data;
+        struct pci_dev *pci = gpu->pci_dev;
+        struct precision_notify *p = (void *)pNvAcpiObject;
+
+        if (pci && pci->vendor == 0x10de && pci->device == 0x24b6 &&
+            pci->subsystem_vendor == 0x1028 && pci->subsystem_device == 0x0a6a) {
+            mutex_init(&p->lock);
+            INIT_DEFERRABLE_WORK(&p->replay, precision_replay);
+            p->enabled = true;
+        }
+    }
 
     if (handle == psr_device_handle)
     {
@@ -240,6 +293,9 @@ static void nv_uninstall_notifier(nv_acpi_t *pNvAcpiObject, acpi_notify_handler 
         }
         else
         {
+            struct precision_notify *p = (void *)pNvAcpiObject;
+            if (p->enabled)
+                cancel_delayed_work_sync(&p->replay);
             nv_kmem_cache_free_stack(pNvAcpiObject->sp);
             os_free_mem((void *)pNvAcpiObject);
         }
@@ -251,7 +307,25 @@ static void nv_uninstall_notifier(nv_acpi_t *pNvAcpiObject, acpi_notify_handler 
 static void nv_acpi_notify_event(acpi_handle handle, u32 event_type, void *data)
 {
     nv_acpi_t  *pNvAcpiObject = data;
-    nv_state_t *nvl = pNvAcpiObject->notifier_data;
+    nv_linux_state_t *nvl = pNvAcpiObject->notifier_data;
+    struct precision_notify *p = data;
+
+    if (p->enabled) {
+        /* Serialize access to the shared RM stack and latest power level. */
+        mutex_lock(&p->lock);
+        if (event_type >= 0xd1 && event_type <= 0xd5) {
+            p->pending = 0;
+            if (event_type <= 0xd2 && pm_runtime_suspended(nvl->dev)) {
+                p->pending = event_type;
+                queue_delayed_work(system_freezable_wq, &p->replay, msecs_to_jiffies(250));
+                mutex_unlock(&p->lock);
+                return;
+            }
+        }
+        rm_acpi_notify(pNvAcpiObject->sp, NV_STATE_PTR(nvl), event_type);
+        mutex_unlock(&p->lock);
+        return;
+    }
 
     /*
      * Function to handle device specific ACPI events such as display hotplug,
