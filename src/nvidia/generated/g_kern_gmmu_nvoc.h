@@ -3035,6 +3035,7 @@ extern const MMU_WALK_CALLBACKS  g_bar2WalkCallbacks;
 extern const MMU_TRACE_CALLBACKS g_gmmuTraceCallbacks;
 
 void       gmmuMemDescCacheFree(GVAS_GPU_STATE *pGpuState);
+void       gmmuFreeDeferredLevels(GVAS_GPU_STATE *pGpuState, NvU32 vasFlags);
 
 #endif // KERN_GMMU_H
 

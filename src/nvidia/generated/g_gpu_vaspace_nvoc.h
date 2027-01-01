@@ -161,6 +161,13 @@ typedef struct GVAS_GPU_STATE
      * Reserved page table entries for the GVA space.
      */
     ReservedPageTableEntriesList reservedPageTableEntries;
+    /*!
+     * While bDeferLevelFree is set, released page level instances are kept on
+     * deferredFreeList. Their memory must not be given back before the TLB
+     * invalidate, because the GPU can still walk them through a cached PDE.
+     */
+    MEMORY_DESCRIPTOR_LIST deferredFreeList;
+    NvBool                 bDeferLevelFree;
 
     /*!
      * FLA Dummy page for short term WAR for FLA Security issue documented in
