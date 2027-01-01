@@ -29,6 +29,7 @@
 #endif
 
 #include "nvidia-drm-priv.h"
+#include "nvidia-drm-helper.h"
 #include "nvidia-drm-gem.h"
 #include "nvidia-drm-fence.h"
 #include "nvidia-dma-resv-helper.h"
@@ -1149,16 +1150,28 @@ static void __nv_drm_semsurf_fence_ctx_destroy(
         ctx->callback.local->wait_value : 0;
     spin_unlock_irqrestore(&ctx->lock, flags);
 
-    if (pendingNvKmsCallback) {
-        WARN_ON(pendingWaitValue == 0);
-        nvKms->unregisterSemaphoreSurfaceCallback(nv_dev->pDevice,
-                                                  ctx->pSemSurface,
-                                                  ctx->base.fenceSemIndex,
-                                                  pendingWaitValue,
-                                                  pendingNvKmsCallback);
-    }
+    {
+        int idx;
 
-    nvKms->freeSemaphoreSurface(nv_dev->pDevice, ctx->pSemSurface);
+        if (nv_drm_dev_enter(nv_dev->dev, &idx)) {
+            struct NvKmsKapiDevice *pDevice = READ_ONCE(nv_dev->pDevice);
+
+            if (pendingNvKmsCallback && pDevice != NULL) {
+                WARN_ON(pendingWaitValue == 0);
+                nvKms->unregisterSemaphoreSurfaceCallback(pDevice,
+                                                          ctx->pSemSurface,
+                                                          ctx->base.fenceSemIndex,
+                                                          pendingWaitValue,
+                                                          pendingNvKmsCallback);
+            }
+
+            if (pDevice != NULL) {
+                nvKms->freeSemaphoreSurface(pDevice, ctx->pSemSurface);
+            }
+
+            nv_drm_dev_exit(idx);
+        }
+    }
 
     /*
      * Now that the semaphore surface, the timer, and the workthread are gone:

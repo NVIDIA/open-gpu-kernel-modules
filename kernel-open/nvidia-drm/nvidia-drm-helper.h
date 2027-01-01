@@ -500,6 +500,25 @@ NvBool nv_drm_blobs_equal(const struct drm_property_blob *old_blob,
  */
 #define NV_DRM_S31_32_ONE (((NvU64) 1) << 32)
 
+static inline bool nv_drm_dev_enter(struct drm_device *dev, int *idx)
+{
+#if defined(NV_DRM_DEV_ENTER_PRESENT)
+    return drm_dev_enter(dev, idx);
+#else
+    *idx = 0;
+    return true;
+#endif
+}
+
+static inline void nv_drm_dev_exit(int idx)
+{
+#if defined(NV_DRM_DEV_ENTER_PRESENT)
+    drm_dev_exit(idx);
+#else
+    (void)idx;
+#endif
+}
+
 #endif /* defined(NV_DRM_AVAILABLE) */
 
 #endif /* __NVIDIA_DRM_HELPER_H__ */

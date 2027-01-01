@@ -124,3 +124,6 @@ NV_CONFTEST_TYPE_COMPILE_TESTS += drm_atomic_helper_plane_state_init
 NV_CONFTEST_TYPE_COMPILE_TESTS += drm_connector_funcs_has_atomic_create_state
 NV_CONFTEST_TYPE_COMPILE_TESTS += drm_crtc_funcs_has_atomic_create_state
 NV_CONFTEST_TYPE_COMPILE_TESTS += drm_plane_funcs_has_atomic_create_state
+NV_CONFTEST_TYPE_COMPILE_TESTS += drm_dev_enter
+NV_CONFTEST_TYPE_COMPILE_TESTS += drmm_add_action_or_reset
+NV_CONFTEST_TYPE_COMPILE_TESTS += drm_dev_fini

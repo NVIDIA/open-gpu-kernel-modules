@@ -41,6 +41,7 @@ static void __nv_drm_gem_nvkms_memory_free(struct nv_drm_gem_object *nv_gem)
     struct nv_drm_device *nv_dev = nv_gem->nv_dev;
     struct nv_drm_gem_nvkms_memory *nv_nvkms_memory =
         to_nv_nvkms_memory(nv_gem);
+    int idx;
 
     if (nv_nvkms_memory->physically_mapped) {
         if (nv_nvkms_memory->pWriteCombinedIORemapAddress != NULL) {
@@ -52,25 +53,34 @@ static void __nv_drm_gem_nvkms_memory_free(struct nv_drm_gem_object *nv_gem)
             nv_drm_vunmap(nv_nvkms_memory->pNumaVMapAddress);
         }
 #endif
+    }
 
-        nvKms->unmapMemory(nv_dev->pDevice,
-                           nv_nvkms_memory->base.pMemory,
-                           NVKMS_KAPI_MAPPING_TYPE_USER,
-                           nv_nvkms_memory->pPhysicalAddress);
+    if (nv_drm_dev_enter(nv_dev->dev, &idx)) {
+        struct NvKmsKapiDevice *pDevice = READ_ONCE(nv_dev->pDevice);
+
+        if (pDevice != NULL) {
+            if (nv_nvkms_memory->physically_mapped) {
+                nvKms->unmapMemory(pDevice,
+                                   nv_nvkms_memory->base.pMemory,
+                                   NVKMS_KAPI_MAPPING_TYPE_USER,
+                                   nv_nvkms_memory->pPhysicalAddress);
+            }
+
+            /* Decrement GC6 blocker if it's still held */
+            if (nv_nvkms_memory->was_mmapped) {
+                nvKms->gc6BlockerRefCntDec(pDevice);
+            }
+
+            /* Free NvKmsKapiMemory handle associated with this gem object */
+            nvKms->freeMemory(pDevice, nv_nvkms_memory->base.pMemory);
+        }
+
+        nv_drm_dev_exit(idx);
     }
 
     if (nv_nvkms_memory->pages_count != 0) {
         nvKms->freeMemoryPages((NvU64 *)nv_nvkms_memory->pages);
     }
-
-    /* Decrement GC6 blocker if it's still held */
-    if (nv_nvkms_memory->was_mmapped) {
-        nvKms->gc6BlockerRefCntDec(nv_dev->pDevice);
-    }
-
-    /* Free NvKmsKapiMemory handle associated with this gem object */
-
-    nvKms->freeMemory(nv_dev->pDevice, nv_nvkms_memory->base.pMemory);
 
     nv_drm_free(nv_nvkms_memory);
 }
@@ -340,13 +350,22 @@ static void __nv_drm_gem_nvkms_prime_vunmap(
         nv_drm_vunmap(address);
     }
 
-    if (nv_nvkms_memory->physically_mapped &&
-        nvKms->isVidmem(nv_gem->pMemory)) {
-        /*
-         * Decrement the GC6 blocker refcount now that the mapping is no longer
-         * needed.
-         */
-        nvKms->gc6BlockerRefCntDec(nv_gem->nv_dev->pDevice);
+    if (nv_nvkms_memory->physically_mapped) {
+        int idx;
+
+        if (nv_drm_dev_enter(nv_gem->nv_dev->dev, &idx)) {
+            struct NvKmsKapiDevice *pDevice = READ_ONCE(nv_gem->nv_dev->pDevice);
+
+            /*
+             * Decrement the GC6 blocker refcount now that the mapping is no longer
+             * needed.
+             */
+            if (pDevice != NULL && nvKms->isVidmem(nv_gem->pMemory)) {
+                nvKms->gc6BlockerRefCntDec(pDevice);
+            }
+
+            nv_drm_dev_exit(idx);
+        }
     }
 }
 
