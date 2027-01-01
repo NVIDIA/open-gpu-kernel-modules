@@ -9153,6 +9153,16 @@ void uvm_va_block_remove_gpu_va_space(uvm_va_block_t *va_block,
         return; // Just leak
     }
 
+    // Older work on this block, such as the unmap push from block_kill() or a
+    // map push from an async migration, is tracked only in va_block->tracker.
+    // That work can write to the page tables freed below, so wait for it too.
+    status = uvm_tracker_add_tracker_safe(&local_tracker, &va_block->tracker);
+    if (status != NV_OK) {
+        UVM_ASSERT(status == uvm_global_get_status());
+        uvm_tracker_deinit(&local_tracker);
+        return; // Just leak
+    }
+
     UVM_ASSERT(!uvm_processor_mask_test(&va_block->mapped, gpu->id));
 
     // Reset the page tables if other allocations could reuse them
@@ -9168,6 +9178,7 @@ void uvm_va_block_remove_gpu_va_space(uvm_va_block_t *va_block,
                                         va_block->end + 1);
         if (status != NV_OK) {
             UVM_ASSERT(status == uvm_global_get_status());
+            uvm_tracker_deinit(&local_tracker);
             return; // Just leak
         }
 
