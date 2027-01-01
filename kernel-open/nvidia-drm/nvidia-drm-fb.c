@@ -33,6 +33,9 @@
 #include "nv_drm_common_ioctl.h"
 
 #include <drm/drm_crtc_helper.h>
+#if defined(NV_DRM_DRM_DAMAGE_HELPER_H_PRESENT)
+#include <drm/drm_damage_helper.h>
+#endif
 
 static void __nv_drm_framebuffer_free(struct nv_drm_framebuffer *nv_fb)
 {
@@ -82,6 +85,9 @@ nv_drm_framebuffer_create_handle(struct drm_framebuffer *fb,
 static struct drm_framebuffer_funcs nv_framebuffer_funcs = {
     .destroy       = nv_drm_framebuffer_destroy,
     .create_handle = nv_drm_framebuffer_create_handle,
+#if defined(NV_DRM_DRM_DAMAGE_HELPER_H_PRESENT)
+    .dirty         = drm_atomic_helper_dirtyfb,
+#endif
 };
 
 static struct nv_drm_framebuffer *nv_drm_framebuffer_alloc(
