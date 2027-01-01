@@ -1064,6 +1064,7 @@ _gvaspaceGpuStateConstruct
              portMemAllocatorGetGlobalNonPaged());
 
     listInitIntrusive(&pGpuState->unpackedMemDescList);
+    listInitIntrusive(&pGpuState->deferredFreeList);
 
     return NV_OK;
 }
@@ -1365,6 +1366,19 @@ _gvaspaceInternalFree
                                                       BUS_FLUSH_SYSTEM_MEMORY);
     }
 
+    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
+    NV_ASSERT(NULL != pGpuState);
+
+    //
+    // The GPU can still reach the page level instances released below through
+    // cached PDEs. Keep their memory until the TLB invalidate at the end of
+    // this function.
+    //
+    if (NULL != pGpuState)
+    {
+        pGpuState->bDeferLevelFree = NV_TRUE;
+    }
+
     //
     // Unmap any leaked mappings.
     //
@@ -1377,9 +1391,6 @@ _gvaspaceInternalFree
     }
 
     // Unpin page tables.
-    pGpuState = gvaspaceGetGpuState(pGVAS, pGpu);
-    NV_ASSERT(NULL != pGpuState);
-
     if (NULL != pGpuState)
     {
         NvU32 pageShift;
@@ -1398,6 +1409,8 @@ _gvaspaceInternalFree
             NV_ASSERT(NV_OK == status);
         }
         FOR_EACH_INDEX_IN_MASK_END
+
+        pGpuState->bDeferLevelFree = NV_FALSE;
     }
 
     if (!pVASBlock->flags.bSkipTlbInvalidateOnFree)
@@ -1405,6 +1418,17 @@ _gvaspaceInternalFree
         kbusFlush_HAL(pGpu, GPU_GET_KERNEL_BUS(pGpu), BUS_FLUSH_VIDEO_MEMORY  |
                                                       BUS_FLUSH_SYSTEM_MEMORY);
         gvaspaceInvalidateTlb(pGVAS, pGpu, PTE_DOWNGRADE);
+    }
+
+    //
+    // After the TLB invalidate the GPU can no longer reach the released
+    // levels, so their memory can be given back. Blocks that set
+    // bSkipTlbInvalidateOnFree leave the invalidate to their caller and are
+    // freed here as before.
+    //
+    if (NULL != pGpuState)
+    {
+        gmmuFreeDeferredLevels(pGpuState, pGVAS->flags);
     }
 
     pGVAS->pHeap->eheapFree(pGVAS->pHeap, pMemBlock->begin);

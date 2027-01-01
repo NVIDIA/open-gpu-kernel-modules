@@ -527,6 +527,53 @@ gmmuMemDescCacheFree
     }
 }
 
+/*!
+ * Give the memory of one page level instance back to its allocator.
+ */
+static void
+_gmmuLevelMemFree
+(
+    GVAS_GPU_STATE    *pGpuState,
+    MEMORY_DESCRIPTOR *pMemDesc,
+    NvU32              vasFlags
+)
+{
+    if ((pMemDesc->pPageHandleList != NULL) &&
+        (listCount(pMemDesc->pPageHandleList) != 0) &&
+        (pGpuState->pPageTableMemPool != NULL))
+    {
+        rmMemPoolFree(pGpuState->pPageTableMemPool,
+                      (RM_POOL_ALLOC_MEMDESC*)pMemDesc,
+                      vasFlags);
+    }
+
+    if (!memdescIsSubMemoryMemDesc(pMemDesc))
+    {
+        memdescFree(pMemDesc);
+    }
+    memdescDestroy(pMemDesc);
+}
+
+/*!
+ * Free the page level instances that were released while bDeferLevelFree was
+ * set. The caller must have finished the TLB invalidate of this VAS.
+ */
+void
+gmmuFreeDeferredLevels
+(
+    GVAS_GPU_STATE *pGpuState,
+    NvU32           vasFlags
+)
+{
+    MEMORY_DESCRIPTOR *pMemDesc;
+
+    while ((pMemDesc = listHead(&pGpuState->deferredFreeList)) != NULL)
+    {
+        listRemove(&pGpuState->deferredFreeList, pMemDesc);
+        _gmmuLevelMemFree(pGpuState, pMemDesc, vasFlags);
+    }
+}
+
 static void
 _gmmuWalkCBLevelFree
 (
@@ -579,20 +626,20 @@ _gmmuWalkCBLevelFree
         }
         else
         {
-            if ((pMemDesc[i]->pPageHandleList != NULL) &&
-                (listCount(pMemDesc[i]->pPageHandleList) != 0) &&
-                (pUserCtx->pGpuState->pPageTableMemPool != NULL))
+            //
+            // The last reference gives the memory back to the allocator. Wait
+            // for the TLB invalidate if the caller asked for that.
+            //
+            if (pUserCtx->pGpuState->bDeferLevelFree &&
+                !memdescIsSubMemoryMemDesc(pMemDesc[i]) &&
+                (pMemDesc[i]->RefCount == 1))
             {
-                rmMemPoolFree(pUserCtx->pGpuState->pPageTableMemPool,
-                              (RM_POOL_ALLOC_MEMDESC*)pMemDesc[i],
-                              pUserCtx->pGVAS->flags);
+                listAppendExisting(&pUserCtx->pGpuState->deferredFreeList, pMemDesc[i]);
             }
-
-            if (!memdescIsSubMemoryMemDesc(pMemDesc[i]))
+            else
             {
-                memdescFree(pMemDesc[i]);
+                _gmmuLevelMemFree(pUserCtx->pGpuState, pMemDesc[i], pUserCtx->pGVAS->flags);
             }
-            memdescDestroy(pMemDesc[i]);
         }
     }
 }
