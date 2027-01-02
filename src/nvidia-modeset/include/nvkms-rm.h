@@ -36,6 +36,14 @@ extern "C" {
 #define NVKMS_RM_HANDLE_SPACE_DEVICE(_i)    ((_i) + 1)
 #define NVKMS_RM_HANDLE_SPACE_FRAMELOCK(_i) (NV_MAX_DEVICES + (_i) + 1)
 
+NvBool nvDpAuxRead(NVConnectorEvoPtr pConnectorEvo,
+                   NvU32 dpcdAddr,
+                   NvU8 *dpcdData,
+                   NvU32 size);
+NvBool nvDpAuxWrite(NVConnectorEvoPtr pConnectorEvo,
+                    NvU32 dpcdAddr,
+                    const NvU8 *dpcdData,
+                    NvU32 size);
 NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                       NvU32 dpcdAddr,
                       NvU8 dpcdData);

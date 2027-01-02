@@ -76,6 +76,8 @@ const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(
 
 void nvKmsServiceNonStallInterrupt(void *dataPtr, NvU32 dataU32);
 
+void nvKmsRestoreEdpLuminanceBacklight(NVConnectorEvoPtr pConnectorEvo);
+
 #ifdef __cplusplus
 };
 #endif
