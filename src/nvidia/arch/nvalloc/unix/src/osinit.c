@@ -1345,7 +1345,7 @@ RmInitNvDevice(
     }
 
     // Configure eGPU setting
-    if (RmCheckForExternalGpu(pGpu, pCl))
+    if (RmCheckForExternalGpu(pGpu, pCl) || nv->is_external_gpu)
     {
         pGpu->setProperty(pGpu, PDB_PROP_GPU_IS_EXTERNAL_GPU, NV_TRUE);
         nv->is_external_gpu = NV_TRUE;

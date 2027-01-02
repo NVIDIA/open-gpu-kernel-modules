@@ -1200,6 +1200,13 @@ nv_pci_probe_body
     nv->handle             = pci_dev;
     nv->flags             |= flags;
 
+#if defined(NV_DEV_IS_REMOVABLE_PRESENT)
+    if (dev_is_removable(&pci_dev->dev))
+    {
+        nv->is_external_gpu = NV_TRUE;
+    }
+#endif
+
     if (nv_cxl_init(nvl) != 0)
         goto failed;
 

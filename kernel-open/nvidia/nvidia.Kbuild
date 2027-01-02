@@ -193,6 +193,7 @@ NV_CONFTEST_FUNCTION_COMPILE_TESTS += get_dev_pagemap_has_pgmap_arg
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += iommu_is_dma_domain
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += use_dma_iommu
 NV_CONFTEST_FUNCTION_COMPILE_TESTS += sg_alloc_table_from_pages_segment
+NV_CONFTEST_FUNCTION_COMPILE_TESTS += dev_is_removable
 
 NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_present_vmap_pfn
 NV_CONFTEST_SYMBOL_COMPILE_TESTS += is_export_symbol_gpl_vmap_pfn
