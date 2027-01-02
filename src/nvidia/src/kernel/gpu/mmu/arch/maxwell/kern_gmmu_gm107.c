@@ -124,9 +124,12 @@ kgmmuInvalidateTlb_GM107
     //
     // Bail out early if
     // 1. The GPU is in reset path.
-    // 2. We are running inside a guest in paravirtualization config.
+    // 2. The GPU is detached or lost.
+    // 3. We are running inside a guest in paravirtualization config.
     //
     if (API_GPU_IN_RESET_SANITY_CHECK(pGpu) ||
+        !API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST) ||
         IS_VIRTUAL_WITHOUT_SRIOV(pGpu) ||
         (IS_VIRTUAL(pGpu) && gpuIsWarBug200577889SriovHeavyEnabled(pGpu)))
     {

@@ -309,6 +309,12 @@ channelServiceScrubberInterrupts(
     NvU32 mcIndex;
     NvU32 engineType;
 
+    if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+    {
+        return;
+    }
+
     if (pChannel->type == SWL_SCRUBBER_CHANNEL)
     {
         mcIndex = MC_ENGINE_IDX_SEC2;
@@ -353,6 +359,13 @@ channelWaitForFinishPayload
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE);
     while (1)
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
+
         if (READ_CHANNEL_PAYLOAD_SEMA(pChannel) >= targetPayload)
         {
             break;
@@ -405,6 +418,13 @@ channelWaitForFreeEntry
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, GPU_TIMEOUT_FLAGS_BYPASS_THREAD_STATE);
     do
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
+
         getIndex = READ_CHANNEL_PB_SEMA(pChannel);
 
         NV_PRINTF(LEVEL_INFO, "Get Index: %x, PayloadIndex: %x\n", getIndex,

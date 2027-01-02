@@ -270,7 +270,9 @@ scrubberDestruct
     pmaUnregMemScrub(pPma);
     portSyncMutexAcquire(pScrubber->pScrubberMutex);
 
-    if (!API_GPU_IN_RESET_SANITY_CHECK(pGpu))
+    if (!API_GPU_IN_RESET_SANITY_CHECK(pGpu) &&
+        API_GPU_ATTACHED_SANITY_CHECK(pGpu) &&
+        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
     {
         RMTIMEOUT     timeout;
         gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
@@ -870,10 +872,29 @@ _scrubWaitAndSave
     if (itemsToSave == 0)
         goto done;
 
+    if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+    {
+        status = NV_ERR_GPU_IS_LOST;
+        goto done;
+    }
+
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
-    while (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
+    for (;;)
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            goto done;
+        }
+
+        if (_scrubCheckProgress(pScrubber) >= (pScrubber->lastSeenIdByClient + itemsToSave))
+        {
+            break;
+        }
+
         _serviceInterrupts(pScrubber);
 
         status = gpuCheckTimeout(pGpu, &timeout);
@@ -881,7 +902,12 @@ _scrubWaitAndSave
         {
             if (status == NV_ERR_TIMEOUT)
             {
-                if (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
+                if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+                    pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+                {
+                    status = NV_ERR_GPU_IS_LOST;
+                }
+                else if (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
                 {
                     NV_PRINTF(LEVEL_ERROR, "Timed out when waiting for scrub jobs to finish.\n");
                 }
@@ -927,11 +953,29 @@ _waitForPayload
         return NV_OK;
     }
 
+    if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+        pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+    {
+        return NV_ERR_GPU_IS_LOST;
+    }
+
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
     // Loop will break out, when the semaphore is equal to payload, or times out
-    while (_scrubCheckProgress(pScrubber) < idToWait)
+    for (;;)
     {
+        if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+            pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+        {
+            status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
+
+        if (_scrubCheckProgress(pScrubber) >= idToWait)
+        {
+            break;
+        }
+
         if (bGpuLockTaken)
         {
             _serviceInterrupts(pScrubber);
@@ -942,7 +986,12 @@ _waitForPayload
         {
             if (status == NV_ERR_TIMEOUT)
             {
-                if (_scrubCheckProgress(pScrubber) < idToWait)
+                if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
+                    pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
+                {
+                    status = NV_ERR_GPU_IS_LOST;
+                }
+                else if (_scrubCheckProgress(pScrubber) < idToWait)
                 {
                     NV_PRINTF(LEVEL_ERROR, "Timed out when waiting for scrub job %llu to finish.\n", idToWait);
                 }

@@ -267,7 +267,9 @@ kfspCleanupBootState_IMPL
 
     kfspReleaseProxyImage(pGpu, pKernelFsp, GPU_STATE_DEFAULT);
 
-    if (pKernelFsp->bClockBoostSupported)
+    if (pKernelFsp->bClockBoostSupported &&
+        API_GPU_ATTACHED_SANITY_CHECK(pGpu) &&
+        !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
     {
         NV_STATUS status = kfspSendClockBoostRpc_HAL(pGpu, pKernelFsp,
                                                      FSP_CLOCK_BOOST_FEATURE_DISABLE_SUBMESSAGE_ID);
