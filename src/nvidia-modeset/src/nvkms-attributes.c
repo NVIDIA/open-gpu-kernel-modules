@@ -21,6 +21,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include "nvkms.h"
 #include "nvkms-evo.h"
 #include "nvkms-types.h"
 #include "nvkms-attributes.h"
@@ -48,34 +49,14 @@
  */
 static NvBool DpySetBacklightBrightness(NVDpyEvoRec *pDpyEvo, NvS64 brightness)
 {
-    NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_PARAMS params = { 0 };
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NvU32 ret;
-
-    if (!pDpyEvo->hasBacklightBrightness) {
+    if (!pDpyEvo->hasBacklightBrightness ||
+        brightness < NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MIN_VALUE ||
+        brightness > NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MAX_VALUE) {
         return FALSE;
     }
 
-    if (brightness > NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MAX_VALUE) {
-        return FALSE;
-    }
-
-    if (brightness < NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MIN_VALUE) {
-        return FALSE;
-    }
-
-    params.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
-    params.brightness = brightness;
-    params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
-
-    ret = nvRmApiControl(
-            nvEvoGlobal.clientHandle,
-            pDevEvo->displayCommonHandle,
-            NV0073_CTRL_CMD_SPECIFIC_SET_BACKLIGHT_BRIGHTNESS,
-            &params, sizeof(params));
-
-    return (ret == NVOS_STATUS_SUCCESS);
+    return nvKmsSetBacklight(nvDpyEvoGetConnectorId(pDpyEvo),
+                             pDpyEvo->pDispEvo, (NvU32)brightness);
 }
 
 /*!
@@ -91,27 +72,16 @@ static NvBool DpySetBacklightBrightness(NVDpyEvoRec *pDpyEvo, NvS64 brightness)
 static NvBool DpyGetBacklightBrightness(const NVDpyEvoRec *pDpyEvo,
                                         NvS64 *pBrightness)
 {
-    NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_PARAMS params = { 0 };
-    NVDispEvoPtr pDispEvo = pDpyEvo->pDispEvo;
-    NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
-    NvU32 ret;
+    NvU32 brightness = 0;
 
-    params.displayId = nvDpyEvoGetConnectorId(pDpyEvo);
-    params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
-
-    ret = nvRmApiControl(
-            nvEvoGlobal.clientHandle,
-            pDevEvo->displayCommonHandle,
-            NV0073_CTRL_CMD_SPECIFIC_GET_BACKLIGHT_BRIGHTNESS,
-            &params, sizeof(params));
-
-    if (ret != NVOS_STATUS_SUCCESS) {
+    if (!nvKmsGetBacklight(nvDpyEvoGetConnectorId(pDpyEvo),
+                           pDpyEvo->pDispEvo, &brightness)) {
         return FALSE;
     }
 
-    nvAssert(params.brightness <= NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MAX_VALUE);
+    nvAssert(brightness <= NV0073_CTRL_BACKLIGHT_BRIGHTNESS_MAX_VALUE);
 
-    *pBrightness = params.brightness;
+    *pBrightness = brightness;
 
     return TRUE;
 }

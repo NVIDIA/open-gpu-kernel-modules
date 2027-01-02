@@ -2488,6 +2488,7 @@ KickoffModesetUpdateState(
             if (pConnectorEvo->pDpLibConnector != NULL) {
                 nvDPPostSetMode(pConnectorEvo->pDpLibConnector,
                                 modesetUpdateState);
+                nvKmsRestoreEdpLuminanceBacklight(pConnectorEvo);
             }  else if (nvConnectorIsDPSerializer(pConnectorEvo)) {
                 nvDPSerializerPostSetMode(pDispEvo, pConnectorEvo);
             } else {

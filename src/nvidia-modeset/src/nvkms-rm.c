@@ -26,6 +26,7 @@
 #include "dp/nvdp-connector.h"
 #include "dp/nvdp-timer.h"
 #include "dp/nvdp-device.h"
+#include "nvkms.h"
 #include "nvkms-rm.h"
 #include "nvkms-rmapi.h"
 #include "g_nvkms-evo-states.h"
@@ -1462,81 +1463,96 @@ static void ProbeVRRCaps(NVDispEvoPtr pDispEvo)
 }
 
 
+NvBool nvDpAuxRead(NVConnectorEvoPtr pConnectorEvo,
+                   NvU32 dpcdAddr,
+                   NvU8 *dpcdData,
+                   NvU32 size)
+{
+    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
+    NvU32 done = 0;
+
+    if (size == 0 || size > NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE) {
+        return FALSE;
+    }
+
+    while (done < size) {
+        NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
+        const NvU32 req = size - done;
+
+        params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
+        params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX) |
+                     DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ);
+        params.addr = dpcdAddr + done;
+        params.size = req - 1U; /* 0-based on input, 1-based on return */
+
+        if (nvRmApiControl(nvEvoGlobal.clientHandle,
+                           pDevEvo->displayCommonHandle,
+                           NV0073_CTRL_CMD_DP_AUXCH_CTRL,
+                           &params, sizeof(params)) != NVOS_STATUS_SUCCESS ||
+            params.size == 0 || params.size > req) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "AUX read failed for DPCD addr 0x%x", dpcdAddr + done);
+            return FALSE;
+        }
+
+        nvkms_memcpy(dpcdData + done, params.data, params.size);
+        done += params.size;
+    }
+
+    return TRUE;
+}
+
+NvBool nvDpAuxWrite(NVConnectorEvoPtr pConnectorEvo,
+                    NvU32 dpcdAddr,
+                    const NvU8 *dpcdData,
+                    NvU32 size)
+{
+    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
+    NvU32 done = 0;
+
+    if (size == 0 || size > NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE) {
+        return FALSE;
+    }
+
+    while (done < size) {
+        NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
+        const NvU32 req = size - done;
+
+        params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
+        params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX) |
+                     DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE);
+        params.addr = dpcdAddr + done;
+        params.size = req - 1U; /* 0-based on input, 1-based on return */
+        nvkms_memcpy(params.data, dpcdData + done, req);
+
+        if (nvRmApiControl(nvEvoGlobal.clientHandle,
+                           pDevEvo->displayCommonHandle,
+                           NV0073_CTRL_CMD_DP_AUXCH_CTRL,
+                           &params, sizeof(params)) != NVOS_STATUS_SUCCESS ||
+            params.size == 0 || params.size > req) {
+            nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                        "AUX write failed for DPCD addr 0x%x", dpcdAddr + done);
+            return FALSE;
+        }
+
+        done += params.size;
+    }
+
+    return TRUE;
+}
+
 static NvBool ReadDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                           NvU32 dpcdAddr,
                           NvU8 *dpcdData)
 {
-    NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
-    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
-
-    params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
-
-    params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX);
-    params.cmd |= DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _READ);
-
-    params.addr = dpcdAddr;
-
-    /* Requested size is 0-based */
-    params.size = 0;
-
-    if (nvRmApiControl(nvEvoGlobal.clientHandle,
-                       pDevEvo->displayCommonHandle,
-                       NV0073_CTRL_CMD_DP_AUXCH_CTRL,
-                       &params, sizeof(params)) != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "AUX read failed for DPCD addr 0x%x",
-                    dpcdAddr);
-        return FALSE;
-    }
-
-    if (params.size != 1U) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "AUX read returned 0 bytes for DPCD addr 0x%x",
-                    dpcdAddr);
-        return FALSE;
-    }
-
-    *dpcdData = params.data[0];
-
-    return TRUE;
+    return nvDpAuxRead(pConnectorEvo, dpcdAddr, dpcdData, 1U);
 }
 
 NvBool nvWriteDPCDReg(NVConnectorEvoPtr pConnectorEvo,
                       NvU32 dpcdAddr,
                       NvU8 dpcdData)
 {
-    NV0073_CTRL_DP_AUXCH_CTRL_PARAMS params = { };
-    NVDevEvoPtr pDevEvo = pConnectorEvo->pDispEvo->pDevEvo;
-
-    params.displayId = nvDpyIdToNvU32(pConnectorEvo->displayId);
-
-    params.cmd = DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_TYPE, _AUX);
-    params.cmd |= DRF_DEF(0073_CTRL, _DP, _AUXCH_CMD_REQ_TYPE, _WRITE);
-
-    params.addr = dpcdAddr;
-    params.data[0] = dpcdData;
-
-    /* Requested size is 0-based */
-    params.size = 0;
-
-    if (nvRmApiControl(nvEvoGlobal.clientHandle,
-                       pDevEvo->displayCommonHandle,
-                       NV0073_CTRL_CMD_DP_AUXCH_CTRL,
-                       &params, sizeof(params)) != NVOS_STATUS_SUCCESS) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "AUX write failed for DPCD addr 0x%x",
-                    dpcdAddr);
-        return FALSE;
-    }
-
-    if (params.size != 1U) {
-        nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
-                    "Wrote 0 bytes for DPCD addr 0x%x",
-                    dpcdAddr);
-        return FALSE;
-    }
-
-    return TRUE;
+    return nvDpAuxWrite(pConnectorEvo, dpcdAddr, &dpcdData, 1U);
 }
 
 enum NvKmsContentProtection nvGetContentProtectionState(const NVDpyEvoRec *pDpyEvo)
@@ -5897,22 +5913,10 @@ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo)
     displayMask = dispParams.availableInternalDisplaysMask;
     for (; displayMask; displayMask &= ~LOWESTBIT(displayMask))
     {
-        NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_PARAMS params = { 0 };
-        NV_STATUS status;
-
         displayId = LOWESTBIT(displayMask);
 
-        params.displayId         = displayId;
-        params.brightnessType = NV0073_CTRL_SPECIFIC_BACKLIGHT_BRIGHTNESS_TYPE_PERCENT100;
-
-        status = nvRmApiControl(nvEvoGlobal.clientHandle,
-                                pDevEvo->displayCommonHandle,
-                                NV0073_CTRL_CMD_SPECIFIC_GET_BACKLIGHT_BRIGHTNESS,
-                                &params, sizeof(params));
-
-        if (status == NV_OK)
+        if (nvKmsGetBacklight(displayId, pDispEvo, &brightness))
         {
-            brightness = params.brightness;
             break;
         }
     }

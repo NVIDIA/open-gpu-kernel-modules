@@ -1688,6 +1688,18 @@ typedef struct _NVConnectorEvoRec {
     NvU8 cpTopology[NVKMS_HDCP_TOPOLOGY_SIZE];
 
     NvBool isHdmiEnabled;
+
+    struct {
+        NvBool probed    : 1;
+        NvBool supported : 1;
+        NvBool rangeRead : 1;
+        NvBool hasTarget : 1;
+        NvBool logged    : 1;
+        NvBool auxMode   : 1;
+        NvU32  brightness;
+        NvU32  minMillinits;
+        NvU32  maxMillinits;
+    } edpLuminanceBacklight;
 } NVConnectorEvoRec;
 
 static inline NvU32 nvConnectorGetORMaskEvo(const NVConnectorEvoRec *pConnectorEvo)
