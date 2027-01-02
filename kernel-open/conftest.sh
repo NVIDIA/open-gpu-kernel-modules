@@ -5730,6 +5730,20 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT" "" "functions"
         ;;
 
+        dev_is_removable)
+            #
+            # Determine if the dev_is_removable() helper is present in
+            # <linux/device.h>.
+            #
+            CODE="
+            #include <linux/device.h>
+            void conftest_dev_is_removable(void) {
+                dev_is_removable();
+            }"
+
+            compile_check_conftest "$CODE" "NV_DEV_IS_REMOVABLE_PRESENT" "" "functions"
+        ;;
+
         drm_atomic_helper_connector_state_init)
             #
             # Determine if __drm_atomic_helper_connector_state_init is present.
