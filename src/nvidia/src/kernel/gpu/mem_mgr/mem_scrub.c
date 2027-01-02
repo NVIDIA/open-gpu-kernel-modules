@@ -881,13 +881,18 @@ _scrubWaitAndSave
 
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
-    while (_scrubCheckProgress(pScrubber) < (pScrubber->lastSeenIdByClient + itemsToSave))
+    for (;;)
     {
         if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
             pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
         {
             status = NV_ERR_GPU_IS_LOST;
             goto done;
+        }
+
+        if (_scrubCheckProgress(pScrubber) >= (pScrubber->lastSeenIdByClient + itemsToSave))
+        {
+            break;
         }
 
         _serviceInterrupts(pScrubber);
@@ -957,12 +962,17 @@ _waitForPayload
     gpuSetTimeout(pGpu, GPU_TIMEOUT_DEFAULT, &timeout, 0);
 
     // Loop will break out, when the semaphore is equal to payload, or times out
-    while (_scrubCheckProgress(pScrubber) < idToWait)
+    for (;;)
     {
         if (!API_GPU_ATTACHED_SANITY_CHECK(pGpu) ||
             pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_LOST))
         {
             status = NV_ERR_GPU_IS_LOST;
+            break;
+        }
+
+        if (_scrubCheckProgress(pScrubber) >= idToWait)
+        {
             break;
         }
 
